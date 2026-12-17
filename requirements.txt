@@ -1,4 +1,6 @@
-gradio
+gradio==6.33.1
 torch
 torchvision
-git+https://github.com/RobustBench/robustbench.git
+# robustbench imports pkg_resources, which setuptools 81+ no longer ships
+setuptools<81
+robustbench @ git+https://github.com/RobustBench/robustbench.git@78fcc9e48a07a861268f295a777b975f25155964

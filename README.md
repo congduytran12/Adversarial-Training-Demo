@@ -28,7 +28,7 @@ The application allows users to upload images, select attack methods, adjust att
 
 ### Prerequisites
 
-- Python 3.7+
+- Python 3.10+
 - CUDA-compatible GPU (optional, but recommended for faster inference)
 - Docker (optional, for containerized deployment)
 
@@ -54,6 +54,7 @@ pip install -r requirements.txt
 docker pull congduytran12/adversarial-training-demo
 docker run -p 7860:7860 congduytran12/adversarial-training-demo
 ```
+The published image is an earlier build with the model weights baked in (about 8.5 GB for amd64). To get the current version of the app, build locally as below.
 
 **Or Build Locally:**
 
@@ -70,8 +71,9 @@ docker build -t adversarial-training-demo .
 
 3. Run the container:
 ```bash
-docker run -p 7860:7860 adversarial-training-demo
+docker run -p 7860:7860 -v adv-models:/app/models adversarial-training-demo
 ```
+The image does not contain model weights. RobustBench downloads each model the first time it is selected (the WRN-94-16 models are large), and the `adv-models` volume keeps them between runs.
 
 The application will be available at `http://localhost:7860`
 
@@ -86,8 +88,10 @@ python app.py
 
 **Option 2: Docker**
 ```bash
-docker run -p 7860:7860 adversarial-training-demo
+docker run -p 7860:7860 -v adv-models:/app/models adversarial-training-demo
 ```
+
+Set `GRADIO_SHARE=1` to also get a temporary public `gradio.live` link (off by default), and `MODEL_DIR` to change where weights are stored (default `./models`).
 
 The Gradio interface will launch in your browser (typically at `http://localhost:7860`).
 
@@ -96,9 +100,10 @@ The Gradio interface will launch in your browser (typically at `http://localhost
 1. **Upload an Image**: Upload an image from CIFAR-10 categories (Airplane, Automobile, Bird, Cat, Deer, Dog, Frog, Horse, Ship, Truck)
 2. **Select Robust Model**: Choose from multiple state-of-the-art robust models
 3. **Select Attack Method**: Choose between FGSM (fast) or AutoAttack variants (stronger but slower)
-4. **Adjust Attack Strength**: Use the epsilon slider (0.0 to 0.1) to control perturbation intensity
-5. **Run Attack**: Click the button to generate adversarial example
-6. **Compare Results**: View upscaled visualizations and predictions from both standard and robust models
+4. **Choose the model to attack**: by default the image is attacked on the *standard* model and then shown to the robust model (a transfer attack, which is a weak test for the robust model). Choose *white-box* to attack the selected robust model itself, which is the meaningful robustness test
+5. **Adjust Attack Strength**: Use the epsilon slider (0.0 to 0.1, default 0.031 ≈ 8/255) to control perturbation intensity
+6. **Run Attack**: Click the button to generate the adversarial example
+7. **Compare Results**: View upscaled visualizations and predictions from both standard and robust models
 
 ## How It Works
 
@@ -132,7 +137,7 @@ Where:
 - **Amini2024 MeanSparse**: Sparse neural network approach
 - **Bartoldson2024 WRN-82-8**: Lighter wide ResNet variant
 
-All robust models maintain accuracy even under strong attacks.
+These models are much harder to fool than the standard model, but they are not immune: robust accuracy on CIFAR-10 at eps = 8/255 is far below clean accuracy (see the RobustBench leaderboard for each model's numbers).
 
 ## CIFAR-10 Classes
 
@@ -153,7 +158,7 @@ The models classify images into 10 categories:
 Key parameters:
 
 - `DEVICE`: Auto-detects CUDA/CPU
-- `epsilon`: Attack strength (0.0 - 0.1, default 0.00)
+- `epsilon`: Attack strength (0.0 - 0.1, default 0.031 ≈ 8/255)
 - Noise amplification: 50x for visualization
 - Image size: 32×32 (CIFAR-10 standard)
 - Attack methods: FGSM, APGD-CE, APGD-DLR, FAB, Square, APGD-T, FAB-T
@@ -161,14 +166,29 @@ Key parameters:
 ## Project Structure
 
 ```
-Adversarial-Training/
-├── app.py           # Main Gradio application
-├── requirements.txt # Dependencies
-├── Dockerfile       # Docker configuration
-├── .dockerignore    # Docker ignore file
-├── models/          # Pre-trained model weights
-└── README.md        # This file
+Adversarial-Training-Demo/
+├── app.py              # Main Gradio application
+├── evaluate.py         # Quick evaluation (10 CIFAR-10 test images) -> evaluation_result.csv
+├── evaluate_v2.py      # Larger evaluation (1000 images, mini-batches) -> evaluation_result.csv
+├── tests/              # Tests with tiny stand-in models (no weights needed)
+├── requirements.txt    # Dependencies
+├── Dockerfile          # Docker configuration
+├── models/             # Model weights, downloaded on first use (git-ignored)
+└── README.md           # This file
 ```
+
+## Evaluation
+
+`python evaluate_v2.py` measures clean and robust accuracy (eps = 8/255) of the standard and the three robust models on 1000 CIFAR-10 test images for every attack, and writes `evaluation_result.csv`. It downloads the weights and is slow without a GPU (a Colab GPU is enough). `evaluate.py` does the same on 10 images for a quick check. Results are not stored in this repo.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest -q
+```
+
+The tests use small stand-in networks, so they check the attack code, the output format and the UI wiring, not the pre-trained models.
 
 ## Technical Details
 
@@ -183,11 +203,11 @@ Adversarial-Training/
 ### Attack Parameters
 
 - **Epsilon Range**: 0.00 - 0.10
-- **Default Epsilon**: 0.00 (standard for CIFAR-10)
+- **Default Epsilon**: 0.031 ≈ 8/255 (the usual CIFAR-10 L-inf budget)
 - **Step Size**: 0.001
 - **Threat Model**: Linf (infinity norm)
 - **Target Dataset**: CIFAR-10
-- **Attack Speed**: FGSM (<1s), AutoAttack variants (2-30s)
+- **Attack Speed**: FGSM is near-instant; AutoAttack variants take longer (seconds on GPU, more on CPU and for the large models)
 
 ## Docker Hub
 

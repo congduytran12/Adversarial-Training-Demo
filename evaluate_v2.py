@@ -4,7 +4,7 @@ from robustbench.utils import load_model
 from autoattack import AutoAttack
 import torch.nn.functional as F
 import csv
-from torch.ultis.data import DataLoader, TensorDataset
+from torch.utils.data import DataLoader, TensorDataset
 from tqdm import tqdm
 
 # setup and configuration
@@ -162,11 +162,12 @@ for model_name, model_id in MODELS.items():
         continue
     
     # clean accuracy
+    correct = 0
     with torch.no_grad():
-        outputs = model(x_test)
-        _, predicted = torch.max(outputs, 1)
-        correct = (predicted == y_test).sum().item()
-        clean_acc = 100 * correct / len(y_test)
+        for start in range(0, len(x_test), BATCH_SIZE):  # batched: the full set can run out of memory
+            xb = x_test[start:start + BATCH_SIZE]
+            correct += (model(xb).argmax(1) == y_test[start:start + BATCH_SIZE]).sum().item()
+    clean_acc = 100 * correct / len(y_test)
     
     print(f"Clean Accuracy: {clean_acc:.2f}%")
     
