@@ -34,3 +34,10 @@ README.md
 # Other
 *.log
 .env
+
+
+# Weights and results
+models/
+*.pt
+*.pth
+evaluation_result*.csv
