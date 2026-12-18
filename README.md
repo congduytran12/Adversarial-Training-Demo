@@ -202,9 +202,22 @@ python evaluate.py --n 200 --models "Standard,Bartoldson2024 WRN-82-8" --attacks
 python evaluate.py --batch-size 8     # if the GPU runs out of memory (the WRN-94-16 models are big)
 ```
 
-It reports clean accuracy and accuracy under each attack, plus **Worst case**: the share of images that no attack fools. Each result is saved in `evaluation_runs/` as soon as it is finished, so a stopped run continues where it stopped. Tables are written to `evaluation_result.csv` and `evaluation_result.md`. It downloads the weights and CIFAR-10, and needs a GPU: the WRN-94-16 models with all seven attacks take many hours on a consumer card, so start with `--n 100` and a few attacks. Results from the 1000-image run are not stored in this repo yet.
+It reports clean accuracy and accuracy under each attack, plus **Worst case**: the share of images that no attack fools. Each result is saved in `evaluation_runs/` as soon as it is finished, so a stopped run continues where it stopped. Tables are written to `evaluation_result.csv` and `evaluation_result.md`. It downloads the weights and CIFAR-10, and needs a GPU: the WRN-94-16 models with all seven attacks take many hours on a consumer card, so start with `--n 100` and a few attacks.
 
 No local GPU? `notebooks/evaluate_colab.ipynb` runs the same script on a Colab GPU and keeps the results and downloaded weights in Google Drive, so a stopped session continues where it stopped.
+
+### Measured results (Colab, 200 images)
+
+Run with `notebooks/evaluate_colab.ipynb` on a Colab T4 GPU: the **first 200** CIFAR-10 test images, Linf eps = 8/255, white-box, with **three attacks only** (FGSM, APGD-CE, APGD-DLR). Accuracy (%):
+
+| Model | Clean | FGSM | APGD-CE | APGD-DLR | Worst case |
+|---|---|---|---|---|---|
+| Standard | 94.50 | 31.50 | 0.00 | 0.00 | 0.00 |
+| Bartoldson2024 WRN-82-8 | 94.50 | 79.00 | 75.00 | 74.00 | 73.50 |
+| Bartoldson2024 WRN-94-16 | 94.00 | 80.50 | 76.50 | 76.50 | 75.50 |
+| Amini2024 MeanSparse WRN-94-16 | 94.00 | 82.00 | 77.00 | 77.50 | 77.00 |
+
+How to read it: with only 200 images the error is about +/-3 points, so the order of the three robust models is not settled. The "Worst case" column covers only these three attacks, so it is an upper bound on true robustness: the published AutoAttack numbers above (full test set, stronger attacks) are lower. MeanSparse is expected to look better here than under an attack that works around it (see the note above). Use `--n 1000` and all seven attacks for a firmer comparison.
 
 ## Tests
 
