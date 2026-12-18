@@ -170,6 +170,7 @@ Adversarial-Training-Demo/
 ├── app.py              # Main Gradio application
 ├── evaluate.py         # Clean and robust accuracy of all models (options, resumable) -> evaluation_result.csv / .md
 ├── evaluate_v2.py      # Old name, calls evaluate.py
+├── notebooks/          # evaluate_colab.ipynb: run the evaluation on a Colab GPU
 ├── tests/              # Tests with tiny stand-in models (no weights needed)
 ├── requirements.txt    # Dependencies
 ├── Dockerfile          # Docker configuration
@@ -201,6 +202,8 @@ python evaluate.py --batch-size 8     # if the GPU runs out of memory (the WRN-9
 ```
 
 It reports clean accuracy and accuracy under each attack, plus **Worst case**: the share of images that no attack fools. Each result is saved in `evaluation_runs/` as soon as it is finished, so a stopped run continues where it stopped. Tables are written to `evaluation_result.csv` and `evaluation_result.md`. It downloads the weights and CIFAR-10, and needs a GPU: the WRN-94-16 models with all seven attacks take many hours on a consumer card, so start with `--n 100` and a few attacks. Results from the 1000-image run are not stored in this repo yet.
+
+No local GPU? `notebooks/evaluate_colab.ipynb` runs the same script on a Colab GPU and keeps the results and downloaded weights in Google Drive, so a stopped session continues where it stopped.
 
 ## Tests
 
