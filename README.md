@@ -6,7 +6,7 @@ An interactive Gradio-based demonstration comparing standard neural networks aga
 
 This demo implements multiple adversarial attack methods including **FGSM** and **AutoAttack** to generate adversarial examples. Users can compare a standard model against various state-of-the-art robust models:
 
-- **Standard ResNet**: A regular model trained on clean images only
+- **Standard model**: RobustBench's standard WideResNet-28-10, trained on clean images only
 - **Robust Models**: Multiple adversarially-trained models from the RobustBench leaderboard:
   - Bartoldson2024 WRN-94-16
   - Amini2024 MeanSparse WRN-94-16
@@ -128,7 +128,7 @@ Where:
 
 ### Models
 
-**Standard Model**: Regular ResNet trained on CIFAR-10 clean images
+**Standard Model**: WideResNet-28-10 trained on CIFAR-10 clean images (RobustBench `Standard`)
 - High accuracy on clean data
 - Vulnerable to adversarial perturbations
 
@@ -168,8 +168,8 @@ Key parameters:
 ```
 Adversarial-Training-Demo/
 ├── app.py              # Main Gradio application
-├── evaluate.py         # Quick evaluation (10 CIFAR-10 test images) -> evaluation_result.csv
-├── evaluate_v2.py      # Larger evaluation (1000 images, mini-batches) -> evaluation_result.csv
+├── evaluate.py         # Clean and robust accuracy of all models (options, resumable) -> evaluation_result.csv / .md
+├── evaluate_v2.py      # Old name, calls evaluate.py
 ├── tests/              # Tests with tiny stand-in models (no weights needed)
 ├── requirements.txt    # Dependencies
 ├── Dockerfile          # Docker configuration
@@ -179,7 +179,28 @@ Adversarial-Training-Demo/
 
 ## Evaluation
 
-`python evaluate_v2.py` measures clean and robust accuracy (eps = 8/255) of the standard and the three robust models on 1000 CIFAR-10 test images for every attack, and writes `evaluation_result.csv`. It downloads the weights and is slow without a GPU (a Colab GPU is enough). `evaluate.py` does the same on 10 images for a quick check. Results are not stored in this repo.
+### Published numbers (RobustBench leaderboard)
+
+Accuracy (%) on the full CIFAR-10 test set (10,000 images), Linf eps = 8/255, standard AutoAttack. These are the figures the RobustBench team lists for each model (from its `model_info` files), not something measured by this repo.
+
+| Model | Architecture | Clean | AutoAttack |
+|---|---|---|---|
+| Standard | WideResNet-28-10 | 94.78 | 0.00 |
+| Bartoldson2024 WRN-94-16 | WideResNet-94-16 | 93.68 | 73.71 |
+| Amini2024 MeanSparse WRN-94-16 | MeanSparse WideResNet-94-16 | 93.60 | 75.28 (73.10 with BPDA) |
+| Bartoldson2024 WRN-82-8 | WideResNet-82-8 | 93.11 | 71.59 |
+
+Two things to keep in mind: the Bartoldson models were trained with 300M extra synthetic images, and MeanSparse adds a mean-centered sparsification step on top of the Bartoldson WRN-94-16. That step blunts the gradients that the attacks follow, which is why the leaderboard footnote gives the lower number (73.10%) once an attack that works around it (APGD with BPDA) is used. The plain gradient attacks in this demo are therefore expected to overstate MeanSparse's robustness.
+
+### Measuring it yourself
+
+```bash
+python evaluate.py                    # first 1000 test images, eps = 8/255, every model and attack
+python evaluate.py --n 200 --models "Standard,Bartoldson2024 WRN-82-8" --attacks FGSM,APGD-CE
+python evaluate.py --batch-size 8     # if the GPU runs out of memory (the WRN-94-16 models are big)
+```
+
+It reports clean accuracy and accuracy under each attack, plus **Worst case**: the share of images that no attack fools. Each result is saved in `evaluation_runs/` as soon as it is finished, so a stopped run continues where it stopped. Tables are written to `evaluation_result.csv` and `evaluation_result.md`. It downloads the weights and CIFAR-10, and needs a GPU: the WRN-94-16 models with all seven attacks take many hours on a consumer card, so start with `--n 100` and a few attacks. Results from the 1000-image run are not stored in this repo yet.
 
 ## Tests
 
@@ -240,4 +261,4 @@ Contributions are welcome! Feel free to:
 
 ---
 
-**Note**: The first run will download pre-trained models (~100MB each), which may take a few minutes depending on your internet connection.
+**Note**: The first run downloads the pre-trained models when you first select them. The Standard and WRN-82-8 models are a few hundred MB; the two WRN-94-16 models are over 1 GB each, so the first run can take a while.

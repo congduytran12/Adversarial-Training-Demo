@@ -1,27 +1,31 @@
-import torch
-from robustbench.data import load_cifar10
-from robustbench.utils import load_model
-from autoattack import AutoAttack
-import torch.nn.functional as F
+"""Clean and robust accuracy of the standard and the robust models on CIFAR-10 test images.
+
+    python evaluate.py                       # 1000 images, eps = 8/255, every model and attack (slow)
+    python evaluate.py --n 100 --models "Standard,Bartoldson2024 WRN-82-8" --attacks FGSM,APGD-CE
+    python evaluate.py --n 100 --batch-size 8          # smaller batches if the GPU runs out of memory
+
+Each (model, attack) result is saved as soon as it is done (one file in --out), so a stopped run
+continues where it stopped. At the end a table is written to evaluation_result.csv and
+evaluation_result.md. "Worst case" is the share of images that every attack that was run fails to
+fool, which is the number that matters for robustness.
+
+Attacks are applied to the model that is being evaluated (white-box), with the Linf threat model.
+"""
+import argparse
 import csv
+import os
+import time
 
-# setup and configuration
-DEVICE = 'cuda' if torch.cuda.is_available() else 'cpu'
-print(f"Running evaluation on {DEVICE}...")
+import numpy as np
+import torch
+import torch.nn.functional as F
 
-# load test data
-x_test, y_test = load_cifar10(n_examples=10)
-x_test, y_test = x_test.to(DEVICE), y_test.to(DEVICE)
-
-# models to evaluate
 MODELS = {
     "Standard": "Standard",
     "Bartoldson2024 WRN-94-16": "Bartoldson2024Adversarial_WRN-94-16",
     "Amini2024 MeanSparse WRN-94-16": "Amini2024MeanSparse_S-WRN-94-16",
     "Bartoldson2024 WRN-82-8": "Bartoldson2024Adversarial_WRN-82-8",
 }
-
-# attacks to evaluate
 ATTACKS = {
     "FGSM": "fgsm",
     "APGD-CE": "apgd-ce",
@@ -29,146 +33,160 @@ ATTACKS = {
     "FAB": "fab",
     "Square": "square",
     "APGD-T": "apgd-t",
-    "FAB-T": "fab-t"
+    "FAB-T": "fab-t",
 }
+WORST = "Worst case"
 
-def fgsm_attack(model, images, labels, epsilon=8/255):
-    """Performs Fast Gradient Sign Method (FGSM) attack."""
-    images_adv = images.clone().detach()
-    images_adv.requires_grad = True
-    
-    # forward pass
-    outputs = model(images_adv)
 
-    # calculate loss (cross-entropy)
-    loss = F.cross_entropy(outputs, labels)
-    
-    # zero gradients
-    model.zero_grad()
+def fgsm_attack(model, images, labels, epsilon):
+    """One gradient-sign step of size epsilon, clipped to the valid image range."""
+    x = images.clone().detach().requires_grad_(True)
+    loss = F.cross_entropy(model(x), labels)
+    grad, = torch.autograd.grad(loss, x)
+    return (x + epsilon * grad.sign()).clamp(0, 1).detach()
 
-    # backward pass
-    loss.backward()
-    
-    # collect data gradient
-    data_grad = images_adv.grad.data
 
-    # create the perturbed image
-    perturbed_images = images_adv + epsilon * data_grad.sign()
+def attack_batch(model, x, y, attack, epsilon, device):
+    if attack == "fgsm":
+        return fgsm_attack(model, x, y, epsilon)
+    from autoattack import AutoAttack  # imported here: only the AutoAttack methods need it
 
-    # clamp to maintain [0, 1] range
-    perturbed_images = torch.clamp(perturbed_images, 0, 1)
-    
-    return perturbed_images
+    adversary = AutoAttack(model, norm="Linf", eps=epsilon, version="custom", attacks_to_run=[attack],
+                           seed=0, verbose=False, device=device)
+    return adversary.run_standard_evaluation(x, y, bs=len(x))
 
-def evaluate_model(model, x_test, y_test, attack_name, attack_type, epsilon=8/255):
-    """Evaluate a model on a specific attack."""
+
+@torch.no_grad()
+def _is_correct(model, x, y):
+    return (model(x).argmax(1) == y).cpu().numpy()
+
+
+def correct_mask(model, x, y, attack, epsilon, batch_size, device):
+    """Boolean array: is each image still classified correctly (attack=None: without any attack)?"""
     model.eval()
-    
-    if attack_type == "fgsm":
-        x_adv = fgsm_attack(model, x_test, y_test, epsilon)
-    else:
+    parts = []
+    for start in range(0, len(x), batch_size):
+        xb, yb = x[start:start + batch_size].to(device), y[start:start + batch_size].to(device)
+        if attack is not None:
+            xb = attack_batch(model, xb, yb, attack, epsilon, device)
+        parts.append(_is_correct(model, xb, yb))
+        if device == "cuda":
+            torch.cuda.empty_cache()
+    return np.concatenate(parts)
+
+
+def _path(out, model_name, attack_name):
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in model_name)
+    return os.path.join(out, f"{safe}__{attack_name}.npy")
+
+
+def run_evaluation(model_names, attack_names, x, y, epsilon, batch_size, out, device, load_model_fn, log=print):
+    """Evaluate every model on the clean images and on each attack, saving each result as it finishes."""
+    os.makedirs(out, exist_ok=True)
+    for model_name in model_names:
+        todo = [a for a in ["Clean"] + list(attack_names) if not os.path.exists(_path(out, model_name, a))]
+        if not todo:
+            log(f"{model_name}: all done already")
+            continue
         try:
-            adversary = AutoAttack(model, norm='Linf', eps=epsilon, version='custom', verbose=False, device=DEVICE)
-            adversary.attacks_to_run = [attack_type]
-            if attack_type in ['apgd-ce', 'apgd-dlr']:
-                adversary.apgd.n_restarts = 1
-            x_adv = adversary.run_standard_evaluation(x_test, y_test)
-        except Exception as e:
-            print(f"  Error with {attack_name}: {e}")
-            return None
-    
-    # calculate accuracy
-    with torch.no_grad():
-        outputs = model(x_adv)
-        _, predicted = torch.max(outputs, 1)
-        correct = (predicted == y_test).sum().item()
-        accuracy = 100 * correct / len(y_test)
-    
-    return accuracy
+            model = load_model_fn(model_name).to(device).eval()
+        except Exception as e:  # missing weights, no network, out of memory
+            log(f"{model_name}: could not load ({e})")
+            continue
+        for attack_name in todo:
+            start = time.time()
+            attack = None if attack_name == "Clean" else ATTACKS[attack_name]
+            try:
+                mask = correct_mask(model, x, y, attack, epsilon, batch_size, device)
+            except Exception as e:
+                log(f"{model_name} / {attack_name}: failed ({type(e).__name__}: {e})")
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+                continue
+            np.save(_path(out, model_name, attack_name), mask)
+            log(f"{model_name} / {attack_name}: {100 * mask.mean():.2f}%  ({time.time() - start:.0f} s)")
+        del model
+        if device == "cuda":
+            torch.cuda.empty_cache()
 
-# run evaluation
-print("\n" + "="*80)
-print("Adversarial Robustness Evaluation")
-print("="*80)
-print(f"Test samples: {len(y_test)}")
-print(f"Epsilon: 8/255")
-print("="*80 + "\n")
 
-results = {}
+def build_table(model_names, attack_names, out):
+    """Rows of accuracies in percent. A missing result is None; Worst case uses the attacks that exist."""
+    rows = []
+    for model_name in model_names:
+        row = {"Model": model_name}
+        masks = []
+        for name in ["Clean"] + list(attack_names):
+            path = _path(out, model_name, name)
+            mask = np.load(path) if os.path.exists(path) else None
+            row[name] = None if mask is None else float(100 * mask.mean())
+            if mask is not None and name != "Clean":
+                masks.append(mask)
+        row[WORST] = float(100 * np.logical_and.reduce(masks).mean()) if masks else None
+        row["_complete"] = len(masks) == len(attack_names)
+        rows.append(row)
+    return rows
 
-for model_name, model_id in MODELS.items():
-    print(f"\n{'='*80}")
-    print(f"Evaluating Model: {model_name}")
-    print(f"{'='*80}")
-    
-    # load model
-    try:
-        model = load_model(model_name=model_id, dataset='cifar10', threat_model='Linf').to(DEVICE)
-        model.eval()
-    except Exception as e:
-        print(f"Error loading model {model_name}: {e}")
-        continue
-    
-    # clean accuracy
-    with torch.no_grad():
-        outputs = model(x_test)
-        _, predicted = torch.max(outputs, 1)
-        correct = (predicted == y_test).sum().item()
-        clean_acc = 100 * correct / len(y_test)
-    
-    print(f"Clean Accuracy: {clean_acc:.2f}%")
-    
-    results[model_name] = {"Clean": clean_acc}
-    
-    # evaluate on each attack
-    for attack_name, attack_type in ATTACKS.items():
-        print(f"  Testing {attack_name}...", end=" ", flush=True)
-        acc = evaluate_model(model, x_test, y_test, attack_name, attack_type)
-        if acc is not None:
-            results[model_name][attack_name] = acc
-            print(f"Robust Accuracy: {acc:.2f}%")
-        else:
-            print("Failed")
-    
-    # free memory
-    del model
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
 
-# print summary
-print("\n" + "="*80)
-print("SUMMARY - Robust Accuracy (%) on Adversarial Examples")
-print("="*80)
-print(f"{'Model':<40} {'Clean':<8}", end="")
-for attack_name in ATTACKS.keys():
-    print(f"{attack_name:<12}", end="")
-print()
-print("-"*80)
+def write_table(rows, attack_names, n, epsilon, csv_path="evaluation_result.csv", md_path="evaluation_result.md"):
+    columns = ["Model", "Clean"] + list(attack_names) + [WORST]
+    fmt = lambda v: "N/A" if v is None else f"{v:.2f}"
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(columns)
+        for r in rows:
+            writer.writerow([r["Model"]] + [fmt(r[c]) for c in columns[1:]])
+    lines = [f"Accuracy (%) on the first {n} CIFAR-10 test images, Linf eps = {epsilon * 255:g}/255, white-box attacks.", "",
+             "| " + " | ".join(columns) + " |", "|" + "---|" * len(columns)]
+    for r in rows:
+        lines.append("| " + " | ".join([r["Model"]] + [fmt(r[c]) for c in columns[1:]]) + " |")
+    if not all(r["_complete"] for r in rows):
+        lines += ["", "Some attacks did not run, so Worst case covers only the attacks shown."]
+    with open(md_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return "\n".join(lines)
 
-for model_name, accs in results.items():
-    print(f"{model_name:<40} {accs.get('Clean', 0):<8.2f}", end="")
-    for attack_name in ATTACKS.keys():
-        if attack_name in accs:
-            print(f"{accs[attack_name]:<12.2f}", end="")
-        else:
-            print(f"{'N/A':<12}", end="")
-    print()
 
-print("="*80)
+def parse_names(text, allowed, what):
+    if not text:
+        return list(allowed)
+    names = [t.strip() for t in text.split(",") if t.strip()]
+    unknown = [n for n in names if n not in allowed]
+    if unknown:
+        raise SystemExit(f"Unknown {what}: {unknown}. Choose from: {list(allowed)}")
+    return names
 
-with open('evaluation_result.csv', 'w', newline='') as csvfile:
-    fieldnames = ['Model', 'Clean'] + list(ATTACKS.keys())
-    writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
 
-    writer.writeheader()
-    for model_name, accs in results.items():
-        row = {'Model': model_name, 'Clean': f"{accs.get('Clean', 0):.2f}"}
-        for attack_name in ATTACKS.keys():
-            if attack_name in accs:
-                row[attack_name] = f"{accs[attack_name]:.2f}"
-            else:
-                row[attack_name] = 'N/A'
-        writer.writerow(row)
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--n", type=int, default=1000, help="number of CIFAR-10 test images (default 1000)")
+    ap.add_argument("--eps", type=float, default=8, help="Linf budget in units of 1/255 (default 8)")
+    ap.add_argument("--batch-size", type=int, default=32)
+    ap.add_argument("--models", help="comma-separated names, default all: " + ", ".join(MODELS))
+    ap.add_argument("--attacks", help="comma-separated names, default all: " + ", ".join(ATTACKS))
+    ap.add_argument("--out", default="evaluation_runs", help="folder for per-result files (resume)")
+    ap.add_argument("--model-dir", default=os.environ.get("MODEL_DIR", "./models"))
+    ap.add_argument("--data-dir", default="./data")
+    args = ap.parse_args(argv)
 
-print("\nResult saved to evaluation_result.csv")
-print("="*80)
+    model_names = parse_names(args.models, MODELS, "model")
+    attack_names = parse_names(args.attacks, ATTACKS, "attack")
+    epsilon = args.eps / 255
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print(f"Device: {torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU (this will be very slow)'}")
+
+    from robustbench.data import load_cifar10
+    from robustbench.utils import load_model
+
+    x, y = load_cifar10(n_examples=args.n, data_dir=args.data_dir)
+    out = os.path.join(args.out, f"n{args.n}_eps{args.eps:g}")
+    run_evaluation(model_names, attack_names, x, y, epsilon, args.batch_size, out, device,
+                   lambda name: load_model(model_name=MODELS[name], model_dir=args.model_dir,
+                                           dataset="cifar10", threat_model="Linf"))
+    rows = build_table(model_names, attack_names, out)
+    print("\n" + write_table(rows, attack_names, args.n, epsilon))
+    print("\nWritten: evaluation_result.csv, evaluation_result.md")
+
+
+if __name__ == "__main__":
+    main()
