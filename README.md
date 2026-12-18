@@ -1,5 +1,7 @@
 # Adversarial Training Demo
 
+[![tests](https://github.com/congduytran12/Adversarial-Training-Demo/actions/workflows/tests.yml/badge.svg)](https://github.com/congduytran12/Adversarial-Training-Demo/actions/workflows/tests.yml) [![lint](https://github.com/congduytran12/Adversarial-Training-Demo/actions/workflows/lint.yml/badge.svg)](https://github.com/congduytran12/Adversarial-Training-Demo/actions/workflows/lint.yml)
+
 An interactive Gradio-based demonstration comparing standard neural networks against adversarially-trained robust models under attack. This project uses [RobustBench](https://github.com/RobustBench/robustbench) to showcase how adversarial training improves model resilience against adversarial attacks.
 
 ## Overview
