@@ -169,7 +169,6 @@ Key parameters:
 Adversarial-Training-Demo/
 ├── app.py              # Main Gradio application
 ├── evaluate.py         # Clean and robust accuracy of all models (options, resumable) -> evaluation_result.csv / .md
-├── evaluate_v2.py      # Old name, calls evaluate.py
 ├── notebooks/          # evaluate_colab.ipynb: run the evaluation on a Colab GPU
 ├── tests/              # Tests with tiny stand-in models (no weights needed)
 ├── requirements.txt    # Dependencies
