@@ -127,3 +127,28 @@ def test_summary_says_whether_the_prediction_changed():
     flipped = {"Cat": 0.2, "Dog": 0.8}
     text = app.summarize(same, same, flipped, same)
     assert "fooled" in text.split("Robust model")[0] and "still correct" in text.split("Robust model")[1]
+
+
+def test_curve_rows_cover_every_model_and_strength_and_start_at_the_clean_answer():
+    clean = app.preprocess(sample_image())
+    models = {"A": TinyNet(1).eval(), "B": TinyNet(2).eval()}
+    table = app.curve_rows(models, clean, epsilons=(0, 0.02, 0.06))
+    assert len(table) == 6
+    assert set(table["Model"]) == {"A", "B"}
+    assert table["Probability"].between(0, 1).all()
+    for name, model in models.items():
+        first = table[(table["Model"] == name) & (table["Epsilon"] == 0)]["Probability"].item()
+        assert first == pytest.approx(float(torch.softmax(model(clean)[0], 0).max()), abs=1e-6)
+
+
+def test_the_attack_lowers_the_confidence_of_a_linear_model():
+    clean = app.preprocess(sample_image())
+    table = app.curve_rows({"A": TinyNet(3).eval()}, clean, epsilons=(0, 0.06))
+    assert table["Probability"].iloc[1] < table["Probability"].iloc[0]
+
+
+def test_run_curve_loads_both_models_and_needs_an_image():
+    with pytest.raises(Exception):
+        app.run_curve(None, "Bartoldson2024 WRN-94-16")
+    table = app.run_curve(sample_image(), "Bartoldson2024 WRN-94-16")
+    assert set(table["Model"]) == {"Standard", "Robust"}
