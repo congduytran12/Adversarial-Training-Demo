@@ -85,7 +85,8 @@ def get_prediction(model, tensor):
 
 
 def amplify_noise(clean_tensor, adv_tensor, gain=50):
-    noise = torch.clamp((adv_tensor - clean_tensor).abs() * gain, 0, 1)
+    # Signed and centred on grey: lighter where the attack added, darker where it removed.
+    noise = torch.clamp(0.5 + (adv_tensor - clean_tensor) * gain, 0, 1)
     return transforms.ToPILImage()(noise.squeeze().cpu())
 
 
