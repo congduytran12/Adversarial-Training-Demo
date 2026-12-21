@@ -9,6 +9,7 @@ except ImportError:  # local runs and Docker
         return fn
 
 import gradio as gr
+import pandas as pd
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -39,6 +40,8 @@ ATTACK_CHOICES = {
 TARGET_STANDARD = "Standard model (then test on the robust model: transfer attack)"
 TARGET_ROBUST = "Selected robust model (white-box: strongest test)"
 DEFAULT_EPSILON = 0.031  # about 8/255, the usual CIFAR-10 Linf budget
+
+CURVE_EPSILONS = (0, 0.004, 0.008, 0.016, 0.024, 0.031, 0.047, 0.063)
 
 _MODELS = {}
 
@@ -154,6 +157,31 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
     )
 
 
+def curve_rows(models, clean, epsilons=CURVE_EPSILONS):
+    """For each model: the probability of its own clean answer after an FGSM attack on that model, per epsilon."""
+    rows = []
+    for name, model in models.items():
+        with torch.no_grad():
+            label = model(clean).argmax(1)
+        for epsilon in epsilons:
+            adv = fgsm_attack(model, clean, label, epsilon)
+            with torch.no_grad():
+                probability = float(F.softmax(model(adv)[0], dim=0)[label.item()])
+            rows.append({"Model": name, "Epsilon": float(epsilon), "Probability": probability})
+    return pd.DataFrame(rows)
+
+
+@gpu
+def run_curve(image, robust_model_choice):
+    """FGSM at several strengths against each model itself (white-box): how fast does its confidence fall?"""
+    if image is None:
+        raise gr.Error("Please upload an image first.")
+    clean = preprocess(image)
+    models = {"Standard": load_cifar_model("Standard"),
+              "Robust": load_cifar_model(MODEL_CHOICES[robust_model_choice])}
+    return curve_rows(models, clean)
+
+
 def build_demo():
     with gr.Blocks() as demo:
         gr.Markdown("# Adversarial Attack Demo (RobustBench)")
@@ -192,6 +220,13 @@ def build_demo():
                 gr.Markdown("### Robust Model")
                 rob_label = gr.Label(num_top_classes=10)
 
+        with gr.Accordion("How fast does each model give way? (strength curve)", open=False):
+            gr.Markdown("Attacks the uploaded image with FGSM at eight strengths, each model on its own, and plots "
+                        "how sure the model stays of its original answer. A curve that falls early is a fragile model.")
+            curve_btn = gr.Button("Draw the curve")
+            curve_plot = gr.LinePlot(x="Epsilon", y="Probability", color="Model", y_lim=[0, 1],
+                                     label="Probability of the original answer")
+
         gr.Markdown(
             """
             ### Notes
@@ -208,6 +243,7 @@ def build_demo():
             inputs=[input_img, epsilon_slider, model_dropdown, attack_dropdown, target_radio],
             outputs=[adv_image_out, noise_image_out, std_label, rob_label, summary_out],
         )
+        curve_btn.click(fn=run_curve, inputs=[input_img, model_dropdown], outputs=curve_plot)
     return demo
 
 

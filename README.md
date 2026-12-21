@@ -25,6 +25,7 @@ The application allows users to upload images, select attack methods, adjust att
 - Multiple robust model choices from RobustBench leaderboard
 - Side-by-side comparison of standard vs. robust model predictions
 - Visualization of adversarial noise (amplified for visibility)
+- Strength curve: FGSM at eight strengths against each model on its own, plotting how sure it stays of its original answer
 - Support for custom image uploads (auto-resized to 32x32 for CIFAR-10)
 - Docker Hub deployment for easy access
 
