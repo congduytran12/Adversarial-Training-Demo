@@ -77,9 +77,14 @@ def test_run_attack_returns_five_outputs(target):
     assert "Standard model" in summary and "Robust model" in summary
 
 
-def test_zero_epsilon_gives_blank_noise():
+def test_zero_epsilon_gives_flat_grey_noise():
     _, noise, _, _, _ = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
-    assert noise.getextrema() == ((0, 0), (0, 0), (0, 0))
+    # The noise is shown signed and centred on mid-grey, so no perturbation is a flat grey image.
+    assert noise.getextrema() == ((127, 127), (127, 127), (127, 127))
+
+def test_nonzero_epsilon_gives_a_visible_noise_pattern():
+    _, noise, _, _, _ = app.run_attack(sample_image(), 0.1, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    assert any(lo != hi for lo, hi in noise.getextrema())
 
 
 def test_attacked_model_is_the_one_chosen(monkeypatch):
