@@ -69,15 +69,16 @@ def test_fgsm_increases_loss():
 
 
 @pytest.mark.parametrize("target", [app.TARGET_STANDARD, app.TARGET_ROBUST])
-def test_run_attack_returns_four_outputs(target):
-    adv, noise, std, rob = app.run_attack(sample_image(), 0.031, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", target)
+def test_run_attack_returns_five_outputs(target):
+    adv, noise, std, rob, summary = app.run_attack(sample_image(), 0.031, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", target)
     assert adv.size == noise.size == (app.DISPLAY_SIZE, app.DISPLAY_SIZE)
     for probs in (std, rob):
         assert set(probs) == set(app.LABELS) and sum(probs.values()) == pytest.approx(1, abs=1e-4)
+    assert "Standard model" in summary and "Robust model" in summary
 
 
 def test_zero_epsilon_gives_blank_noise():
-    _, noise, _, _ = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    _, noise, _, _, _ = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
     assert noise.getextrema() == ((0, 0), (0, 0), (0, 0))
 
 
@@ -102,7 +103,7 @@ def test_autoattack_failure_falls_back_to_fgsm(monkeypatch):
 
     monkeypatch.setattr(app, "autoattack_attack", boom)
     out = app.run_attack(sample_image(), 0.03, "Bartoldson2024 WRN-82-8", "APGD-CE (Strong)")
-    assert len(out) == 4
+    assert len(out) == 5
 
 
 def test_missing_image_raises_a_gradio_error():
@@ -114,3 +115,10 @@ def test_missing_image_raises_a_gradio_error():
 def test_ui_builds_and_launches_with_theme():
     demo = app.build_demo()
     assert demo is not None
+
+
+def test_summary_says_whether_the_prediction_changed():
+    same = {"Cat": 0.9, "Dog": 0.1}
+    flipped = {"Cat": 0.2, "Dog": 0.8}
+    text = app.summarize(same, same, flipped, same)
+    assert "fooled" in text.split("Robust model")[0] and "still correct" in text.split("Robust model")[1]
