@@ -86,8 +86,28 @@ def enlarge(img):
     return img.resize((DISPLAY_SIZE, DISPLAY_SIZE), Image.NEAREST)
 
 
+def top_label(probs):
+    label = max(probs, key=probs.get)
+    return label, probs[label]
+
+
+def summarize(clean_std, clean_rob, adv_std, adv_rob):
+    """One readable sentence per stage: did the attack change what each model sees?"""
+    def line(clean, adv):
+        (c, cp), (a, ap) = top_label(clean), top_label(adv)
+        verdict = "✅ still correct" if a == c else "⚠️ fooled"
+        return f"{c} ({cp:.0%}) → **{a}** ({ap:.0%}) {verdict}"
+
+    return (
+        "### Result\n"
+        f"- **Standard model:** {line(clean_std, adv_std)}\n"
+        f"- **Robust model:** {line(clean_rob, adv_rob)}\n\n"
+        "*“Fooled” means the top class changed compared with the clean image.*"
+    )
+
+
 def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target=TARGET_STANDARD):
-    """Attack one image and return (adversarial image, noise image, standard label, robust label)."""
+    """Attack one image and return (adversarial image, noise image, standard label, robust label, summary)."""
     if image is None:
         raise gr.Error("Please upload an image first.")
 
@@ -101,6 +121,8 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
         labels = victim(clean).argmax(1)
 
     attack_type = ATTACK_CHOICES[attack_choice]
+    if attack_type != "fgsm" and epsilon > 0 and DEVICE == "cpu":
+        gr.Info(f"{attack_choice} is slow on a CPU: it can take a minute or more.")
     if epsilon == 0:
         adv = clean
     elif attack_type == "fgsm":
@@ -112,11 +134,14 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
             gr.Warning(f"{attack_choice} failed ({e}); used FGSM instead.")
             adv = fgsm_attack(victim, clean, labels, epsilon)
 
+    adv_std, adv_rob = get_prediction(standard, adv), get_prediction(robust, adv)
+    summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob)
     return (
         enlarge(transforms.ToPILImage()(adv.squeeze().cpu())),
         enlarge(amplify_noise(clean, adv)),
-        get_prediction(standard, adv),
-        get_prediction(robust, adv),
+        adv_std,
+        adv_rob,
+        summary,
     )
 
 
@@ -148,6 +173,7 @@ def build_demo():
                 adv_image_out = gr.Image(label="Attacked Image (Adversarial)")
                 noise_image_out = gr.Image(label="The Noise Pattern (Amplified 50x)")
 
+        summary_out = gr.Markdown("Run an attack to see whether each model's prediction changes.")
         gr.Markdown("### Model Predictions on the Attacked Image")
         with gr.Row():
             with gr.Column():
@@ -171,7 +197,7 @@ def build_demo():
         run_btn.click(
             fn=run_attack,
             inputs=[input_img, epsilon_slider, model_dropdown, attack_dropdown, target_radio],
-            outputs=[adv_image_out, noise_image_out, std_label, rob_label],
+            outputs=[adv_image_out, noise_image_out, std_label, rob_label, summary_out],
         )
     return demo
 
