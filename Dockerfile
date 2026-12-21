@@ -10,8 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY requirements.txt .
 
-# CPU-only PyTorch first, so requirements.txt does not pull the large CUDA build
-RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
+# The CPU PyTorch index has no usable metadata for some small packages (typing-extensions, flit_core),
+# so install torch's plain dependencies from PyPI first, then torch itself from the CPU-only index.
+# This also keeps requirements.txt from pulling the large CUDA build.
+RUN pip install --no-cache-dir typing-extensions filelock networkx jinja2 fsspec sympy mpmath markupsafe numpy pillow && \
+    pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
