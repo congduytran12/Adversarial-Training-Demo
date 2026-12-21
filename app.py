@@ -1,6 +1,13 @@
 """Gradio demo: standard vs. adversarially trained CIFAR-10 models under attack (RobustBench)."""
 import os
 
+try:
+    import spaces  # Hugging Face ZeroGPU; must be imported before torch
+    gpu = spaces.GPU(duration=120)
+except ImportError:  # local runs and Docker
+    def gpu(fn):
+        return fn
+
 import gradio as gr
 import torch
 import torch.nn.functional as F
@@ -106,6 +113,7 @@ def summarize(clean_std, clean_rob, adv_std, adv_rob):
     )
 
 
+@gpu
 def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target=TARGET_STANDARD):
     """Attack one image and return (adversarial image, noise image, standard label, robust label, summary)."""
     if image is None:
