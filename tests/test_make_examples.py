@@ -61,13 +61,48 @@ def test_check_accepts_matching_files_and_names_the_ones_that_differ(data, tmp_p
 
     Image.fromarray(np.full((32, 32, 3), 99, dtype=np.uint8)).save(tmp_path / "05_dog.png")
     Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(tmp_path / "06_frog.png")
-    Image.fromarray(samples[0]).save(tmp_path / "my_photo.png")
     (tmp_path / "notes.txt").write_text("not a picture")
     problems = me.check_examples(samples, str(tmp_path))
-    assert len(problems) == 3
+    assert len(problems) == 2
     assert any(p.startswith("05_dog.png") and "differs" in p for p in problems)
     assert any(p.startswith("06_frog.png") and "16x16" in p for p in problems)
-    assert any(p.startswith("my_photo.png") and "not named" in p for p in problems)
+
+
+def test_pictures_of_your_own_are_not_compared_and_not_a_problem(data, tmp_path):
+    samples = me.first_per_class(*data)
+    me.write_examples(samples, str(tmp_path))
+    Image.fromarray(np.full((32, 32, 3), 99, dtype=np.uint8)).save(tmp_path / "my_photo.png")
+    Image.fromarray(np.zeros((64, 48, 3), dtype=np.uint8)).save(tmp_path / "03_cat_copy.png")  # any size, any name
+    assert me.check_examples(samples, str(tmp_path)) == []
+
+
+def test_a_file_that_is_not_a_readable_picture_is_reported_instead_of_crashing_the_check(data, tmp_path):
+    samples = me.first_per_class(*data)
+    me.write_examples(samples, str(tmp_path))
+    (tmp_path / "03_cat.png").write_bytes(b"this is not a PNG")
+    (tmp_path / "04_deer.png").write_bytes((tmp_path / "04_deer.png").read_bytes()[:50])  # cut short
+    problems = me.check_examples(samples, str(tmp_path))
+    assert sorted(p.split(":")[0] for p in problems) == ["03_cat.png", "04_deer.png"]
+    assert all("cannot be read as a picture" in p for p in problems)
+
+
+def test_a_save_that_fails_leaves_the_old_file_and_no_half_picture(data, tmp_path, monkeypatch):
+    samples = me.first_per_class(*data)
+    me.write_examples({3: samples[3]}, str(tmp_path))
+    before = (tmp_path / "03_cat.png").read_bytes()
+
+    def disk_full_after_a_few_bytes(self, fp, *args, **kwargs):
+        with open(fp, "wb") as out:
+            out.write(b"\x89PNG\r\n")
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(Image.Image, "save", disk_full_after_a_few_bytes)
+    with pytest.raises(OSError, match="No space"):
+        me.write_examples({3: samples[3]}, str(tmp_path), force=True)
+    assert (tmp_path / "03_cat.png").read_bytes() == before
+    assert os.listdir(tmp_path) == ["03_cat.png"]  # no temporary file left behind
+    monkeypatch.undo()
+    assert me.check_examples(samples, str(tmp_path)) == []
 
 
 def test_check_on_a_missing_folder_has_nothing_to_complain_about(data, tmp_path):
@@ -82,8 +117,11 @@ def test_the_command_writes_then_checks(data, tmp_path, capsys):
     assert me.main(["--out", out], loader=loader(data)) == 0  # nothing new the second time
     assert "nothing new" in capsys.readouterr().out
     assert me.main(["--out", out, "--check"], loader=loader(data)) == 0
-    assert "10 of 10 files match" in capsys.readouterr().out
+    assert "10 of 10 official files match" in capsys.readouterr().out
+    Image.fromarray(np.full((32, 32, 3), 99, dtype=np.uint8)).save(os.path.join(out, "my_photo.png"))
+    assert me.main(["--out", out, "--check"], loader=loader(data)) == 0  # a picture of your own is not a failure
+    assert "1 other PNG file(s) were not compared" in capsys.readouterr().out
     Image.fromarray(np.full((32, 32, 3), 99, dtype=np.uint8)).save(os.path.join(out, "02_bird.png"))
     assert me.main(["--out", out, "--check"], loader=loader(data)) == 1
     report = capsys.readouterr().out
-    assert "02_bird.png" in report and "9 of 10 files match" in report
+    assert "02_bird.png" in report and "9 of 10 official files match" in report
