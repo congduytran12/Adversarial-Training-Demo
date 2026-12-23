@@ -161,13 +161,13 @@ The models classify images into 10 categories:
 
 ## Example images
 
-The `examples/` folder holds eight CIFAR-10 test images (airplane, automobile, cat, dog, frog, horse, ship, truck) that the page offers under the upload box. They are 32×32 PNG files named `<class number>_<class name>.png`, copied from the CIFAR-10 sample images that ship with [Foolbox](https://github.com/bethgelab/foolbox) (MIT license). Foolbox bundles only 20 of them, so bird and deer are missing. Every PNG in the folder is offered, so you can add your own 32×32 pictures.
+The `examples/` folder holds eight CIFAR-10 test images (airplane, automobile, cat, dog, frog, horse, ship, truck) that the page offers under the upload box. They are 32×32 PNG files named `<class number>_<class name>.png`, copied from the CIFAR-10 sample images that ship with [Foolbox](https://github.com/bethgelab/foolbox) (MIT license). Foolbox bundles only 20 of them, so bird and deer are missing. Every PNG in the folder is offered, so you can add your own 32×32 pictures (give them any name that is not `<class number>_<class name>.png`; `--check` below leaves them alone).
 
 `tools/make_examples.py` writes the first test image of each class from the official data. It needs internet: the first run downloads CIFAR-10 (about 170 MB) into `./data`.
 
 ```bash
 python tools/make_examples.py          # adds the classes that have no file yet (bird, deer)
-python tools/make_examples.py --check  # compares every file with the official test set
+python tools/make_examples.py --check  # compares the official files with the official test set; your own pictures are skipped
 python tools/make_examples.py --force  # rewrites every file from the official data
 ```
 

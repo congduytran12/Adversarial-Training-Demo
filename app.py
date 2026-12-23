@@ -117,14 +117,20 @@ TARGET_NOTES = {
 }
 
 
-def summarize(clean_std, clean_rob, adv_std, adv_rob, attack_target=None):
+NO_ATTACK_NOTE = "The attack strength is 0, so no attack was run: the attacked image is the original."
+
+
+def summarize(clean_std, clean_rob, adv_std, adv_rob, attack_target=None, attacked=True):
     """One readable sentence per stage: did the attack change what each model sees?"""
     def line(clean, adv):
         (c, cp), (a, ap) = top_label(clean), top_label(adv)
         verdict = "✅ still correct" if a == c else "⚠️ fooled"
         return f"{c} ({cp:.0%}) → **{a}** ({ap:.0%}) {verdict}"
 
-    note = f"*{TARGET_NOTES[attack_target]}*\n\n" if attack_target in TARGET_NOTES else ""
+    if not attacked:
+        note = f"*{NO_ATTACK_NOTE}*\n\n"
+    else:
+        note = f"*{TARGET_NOTES[attack_target]}*\n\n" if attack_target in TARGET_NOTES else ""
     return (
         "### Result\n"
         f"- **Standard model:** {line(clean_std, adv_std)}\n"
@@ -196,7 +202,8 @@ def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_ta
             adv = fgsm_attack(victim, clean, labels, epsilon)
 
     adv_std, adv_rob = get_prediction(standard, adv), get_prediction(robust, adv)
-    summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob, attack_target)
+    summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob,
+                        attack_target, attacked=epsilon > 0)
     return (
         enlarge(transforms.ToPILImage()(clean.squeeze().cpu())),  # what the models were given: the 32x32 image
         enlarge(transforms.ToPILImage()(adv.squeeze().cpu())),
