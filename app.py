@@ -17,6 +17,7 @@ from torchvision import transforms
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODEL_DIR = os.environ.get("MODEL_DIR", "./models")  # RobustBench downloads weights here
+EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")  # CIFAR-10 sample images (PNG)
 DISPLAY_SIZE = 256  # images are 32x32; they are shown enlarged with nearest-neighbour
 
 LABELS = ["Airplane", "Automobile", "Bird", "Cat", "Deer", "Dog", "Frog", "Horse", "Ship", "Truck"]
@@ -37,11 +38,17 @@ ATTACK_CHOICES = {
     "FAB-T (Targeted)": "fab-t",
 }
 
+DEFAULT_ATTACK = "FGSM (Fast)"
+
 TARGET_STANDARD = "Standard model (then test on the robust model: transfer attack)"
 TARGET_ROBUST = "Selected robust model (white-box: strongest test)"
-DEFAULT_EPSILON = 0.031  # about 8/255, the usual CIFAR-10 Linf budget
 
-CURVE_EPSILONS = (0, 0.004, 0.008, 0.016, 0.024, 0.031, 0.047, 0.063)
+# Attack strength is counted in 1/255 steps, the size of one pixel level; the attacks themselves work on a 0-1 scale.
+EPSILON_SCALE = 255
+DEFAULT_EPSILON_255 = 8  # the usual CIFAR-10 Linf budget (8/255 = 0.031)
+MAX_EPSILON_255 = 26  # about 0.1, where the old 0-0.1 slider ended
+
+CURVE_EPSILONS_255 = (0, 1, 2, 4, 6, 8, 12, 16)
 
 _MODELS = {}
 
@@ -102,24 +109,64 @@ def top_label(probs):
     return label, probs[label]
 
 
-def summarize(clean_std, clean_rob, adv_std, adv_rob):
+TARGET_NOTES = {
+    TARGET_ROBUST: "The attack was computed on the **robust model** (white-box). The standard model only sees the "
+                   "finished image, so its line shows how well the attack carries over to it.",
+    TARGET_STANDARD: "The attack was computed on the **standard model**. The robust model only sees the finished "
+                     "image (a transfer attack, a weak test for it): choose *white-box* to attack it directly.",
+}
+
+
+def summarize(clean_std, clean_rob, adv_std, adv_rob, attack_target=None):
     """One readable sentence per stage: did the attack change what each model sees?"""
     def line(clean, adv):
         (c, cp), (a, ap) = top_label(clean), top_label(adv)
         verdict = "✅ still correct" if a == c else "⚠️ fooled"
         return f"{c} ({cp:.0%}) → **{a}** ({ap:.0%}) {verdict}"
 
+    note = f"*{TARGET_NOTES[attack_target]}*\n\n" if attack_target in TARGET_NOTES else ""
     return (
         "### Result\n"
         f"- **Standard model:** {line(clean_std, adv_std)}\n"
         f"- **Robust model:** {line(clean_rob, adv_rob)}\n\n"
+        f"{note}"
         "*“Fooled” means the top class changed compared with the clean image.*"
     )
 
 
+def to_epsilon(steps):
+    """Slider value in 1/255 steps -> the 0-1 pixel scale that the attacks use."""
+    return steps / EPSILON_SCALE
+
+
+def attack_notice(attack_choice, device=None):
+    """Warning to show before the run for attacks that are slow on a CPU ('' when there is nothing to warn about)."""
+    if ATTACK_CHOICES.get(attack_choice, "fgsm") == "fgsm" or (device or DEVICE) != "cpu":
+        return ""
+    return (f"{attack_choice} takes many gradient steps or queries and this server has no GPU, so one image can "
+            "take several minutes or more (FAB, Square and the targeted attacks are the slowest). "
+            "FGSM (Fast) is a single step.")
+
+
+def notice_box(attack_choice):
+    """The text box under the attack menu: the warning for slow attacks, hidden when there is none."""
+    notice = attack_notice(attack_choice)
+    return gr.Markdown(f"⏱️ {notice}" if notice else "", visible=bool(notice))
+
+
+def example_images(directory=EXAMPLES_DIR):
+    """Paths of the sample images (PNG files in `directory`), in file-name order; [] if there are none."""
+    if not os.path.isdir(directory):
+        return []
+    return [os.path.join(directory, name) for name in sorted(os.listdir(directory)) if name.lower().endswith(".png")]
+
+
 @gpu
-def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target=TARGET_STANDARD):
-    """Attack one image and return (adversarial image, noise image, standard label, robust label, summary)."""
+def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_target=TARGET_ROBUST):
+    """Attack one image (strength in 1/255 steps).
+
+    Returns (original 32x32 image, adversarial image, noise image, standard label, robust label, summary).
+    """
     if image is None:
         raise gr.Error("Please upload an image first.")
 
@@ -132,9 +179,11 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
     with torch.no_grad():
         labels = victim(clean).argmax(1)
 
+    epsilon = to_epsilon(epsilon_255)
     attack_type = ATTACK_CHOICES[attack_choice]
-    if attack_type != "fgsm" and epsilon > 0 and DEVICE == "cpu":
-        gr.Info(f"{attack_choice} is slow on a CPU: it can take a minute or more.")
+    notice = attack_notice(attack_choice)
+    if notice and epsilon > 0:
+        gr.Info(notice)
     if epsilon == 0:
         adv = clean
     elif attack_type == "fgsm":
@@ -147,8 +196,9 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
             adv = fgsm_attack(victim, clean, labels, epsilon)
 
     adv_std, adv_rob = get_prediction(standard, adv), get_prediction(robust, adv)
-    summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob)
+    summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob, attack_target)
     return (
+        enlarge(transforms.ToPILImage()(clean.squeeze().cpu())),  # what the models were given: the 32x32 image
         enlarge(transforms.ToPILImage()(adv.squeeze().cpu())),
         enlarge(amplify_noise(clean, adv)),
         adv_std,
@@ -157,17 +207,20 @@ def run_attack(image, epsilon, robust_model_choice, attack_choice, attack_target
     )
 
 
-def curve_rows(models, clean, epsilons=CURVE_EPSILONS):
-    """For each model: the probability of its own clean answer after an FGSM attack on that model, per epsilon."""
+def curve_rows(models, clean, epsilons_255=CURVE_EPSILONS_255):
+    """For each model: the probability of its own clean answer after an FGSM attack on that model, per strength.
+
+    The Epsilon column counts in 1/255 steps, like the slider.
+    """
     rows = []
     for name, model in models.items():
         with torch.no_grad():
             label = model(clean).argmax(1)
-        for epsilon in epsilons:
-            adv = fgsm_attack(model, clean, label, epsilon)
+        for steps in epsilons_255:
+            adv = fgsm_attack(model, clean, label, to_epsilon(steps))
             with torch.no_grad():
                 probability = float(F.softmax(model(adv)[0], dim=0)[label.item()])
-            rows.append({"Model": name, "Epsilon": float(epsilon), "Probability": probability})
+            rows.append({"Model": name, "Epsilon": float(steps), "Probability": probability})
     return pd.DataFrame(rows)
 
 
@@ -194,20 +247,28 @@ def build_demo():
                     + " | ".join(f"**{n}**" for n in LABELS)
                     + "\n\n*It is resized to 32×32 pixels.*"
                 )
-                input_img = gr.Image(label="Upload Image (resized to 32x32)", type="pil")
+                input_img = gr.Image(label="Upload Image (resized to 32x32)", type="pil", height=DISPLAY_SIZE)
+                examples = example_images()
+                if examples:  # click one to fill the box above; nothing runs until "Run Attack"
+                    gr.Examples(examples=[[path] for path in examples], inputs=[input_img],
+                                label="Or start from a CIFAR-10 test image", examples_per_page=len(examples))
                 model_dropdown = gr.Dropdown(choices=list(MODEL_CHOICES), value="Bartoldson2024 WRN-94-16",
                                              label="Select Robust Model")
-                attack_dropdown = gr.Dropdown(choices=list(ATTACK_CHOICES), value="FGSM (Fast)",
+                attack_dropdown = gr.Dropdown(choices=list(ATTACK_CHOICES), value=DEFAULT_ATTACK,
                                               label="Select Attack Method")
-                target_radio = gr.Radio(choices=[TARGET_STANDARD, TARGET_ROBUST], value=TARGET_STANDARD,
+                attack_note = notice_box(DEFAULT_ATTACK)
+                target_radio = gr.Radio(choices=[TARGET_ROBUST, TARGET_STANDARD], value=TARGET_ROBUST,
                                         label="Model to attack")
-                epsilon_slider = gr.Slider(0, 0.1, value=DEFAULT_EPSILON, step=0.001,
-                                           label="Attack Strength (Epsilon, L-infinity; 0.031 ≈ 8/255)")
+                epsilon_slider = gr.Slider(0, MAX_EPSILON_255, value=DEFAULT_EPSILON_255, step=1,
+                                           label="Attack Strength (Epsilon, in 1/255 steps)",
+                                           info="8 is the usual CIFAR-10 budget (8/255 ≈ 0.031). 0 means no attack.")
                 run_btn = gr.Button("Run Attack", variant="primary")
 
             with gr.Column(scale=1):
                 gr.Markdown("### Visualization")
-                adv_image_out = gr.Image(label="Attacked Image (Adversarial)")
+                with gr.Row():
+                    original_out = gr.Image(label="Original (32×32)")
+                    adv_image_out = gr.Image(label="Attacked (Adversarial)")
                 noise_image_out = gr.Image(label="The Noise Pattern (Amplified 50x)")
 
         summary_out = gr.Markdown("Run an attack to see whether each model's prediction changes.")
@@ -225,15 +286,20 @@ def build_demo():
                         "how sure the model stays of its original answer. A curve that falls early is a fragile model.")
             curve_btn = gr.Button("Draw the curve")
             curve_plot = gr.LinePlot(x="Epsilon", y="Probability", color="Model", y_lim=[0, 1],
+                                     x_title="Epsilon (in 1/255 steps)",
                                      label="Probability of the original answer")
 
         gr.Markdown(
             """
             ### Notes
-            - **Transfer attack (default):** the image is attacked on the standard model and then shown to the robust
-              model. This is a weak test for the robust model. Choose *white-box* to attack the robust model itself.
+            - **White-box (default):** the attack is computed on the robust model you selected, which is the real test
+              of its robustness. **Transfer:** the image is attacked on the standard model and then shown to the robust
+              model, a weak test that makes the robust model look stronger than it is.
             - **FGSM** is a single step; **APGD-CE/DLR**, **FAB**, **Square** and the targeted **APGD-T/FAB-T** attacks
               (from AutoAttack) are iterative and slower, especially on CPU.
+            - **Original** is your image shrunk to 32×32 pixels, which is all the models ever see; the attacked image
+              is that same picture plus the noise.
+            - Attack strength is counted in 1/255 steps (one pixel level): 8 is the usual CIFAR-10 budget.
             - The first run of each model downloads its weights (large for the WRN-94-16 models).
             """
         )
@@ -241,8 +307,9 @@ def build_demo():
         run_btn.click(
             fn=run_attack,
             inputs=[input_img, epsilon_slider, model_dropdown, attack_dropdown, target_radio],
-            outputs=[adv_image_out, noise_image_out, std_label, rob_label, summary_out],
+            outputs=[original_out, adv_image_out, noise_image_out, std_label, rob_label, summary_out],
         )
+        attack_dropdown.change(fn=notice_box, inputs=attack_dropdown, outputs=attack_note)
         curve_btn.click(fn=run_curve, inputs=[input_img, model_dropdown], outputs=curve_plot)
     return demo
 

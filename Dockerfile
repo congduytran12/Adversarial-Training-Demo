@@ -18,6 +18,7 @@ RUN pip install --no-cache-dir typing-extensions filelock networkx jinja2 fsspec
     pip install --no-cache-dir -r requirements.txt
 
 COPY app.py .
+COPY examples ./examples
 
 # RobustBench downloads model weights here on first use. Mount a volume to keep them between runs:
 #   docker run -p 7860:7860 -v adv-models:/app/models adversarial-training-demo

@@ -24,9 +24,10 @@ The application allows users to upload images, select attack methods, adjust att
 - Multiple attack methods: FGSM, APGD-CE, APGD-DLR, FAB, Square, and targeted variants
 - Multiple robust model choices from RobustBench leaderboard
 - Side-by-side comparison of standard vs. robust model predictions
-- Visualization of adversarial noise (amplified for visibility)
+- Visualization of adversarial noise (amplified for visibility), with the original 32×32 image shown next to the attacked one
 - Strength curve: FGSM at eight strengths against each model on its own, plotting how sure it stays of its original answer
-- Support for custom image uploads (auto-resized to 32x32 for CIFAR-10)
+- Support for custom image uploads (auto-resized to 32x32 for CIFAR-10), or one click on a CIFAR-10 test image (see [Example images](#example-images))
+- A warning under the attack menu, before you run, when the chosen attack is slow on a CPU
 - Docker Hub deployment for easy access
 
 ## Installation
@@ -102,13 +103,13 @@ The Gradio interface will launch in your browser (typically at `http://localhost
 
 ### Using the Interface
 
-1. **Upload an Image**: Upload an image from CIFAR-10 categories (Airplane, Automobile, Bird, Cat, Deer, Dog, Frog, Horse, Ship, Truck)
+1. **Upload an Image**: Upload an image from CIFAR-10 categories (Airplane, Automobile, Bird, Cat, Deer, Dog, Frog, Horse, Ship, Truck), or click one of the sample images under the upload box (it only fills the box; nothing runs until you press *Run Attack*)
 2. **Select Robust Model**: Choose from multiple state-of-the-art robust models
-3. **Select Attack Method**: Choose between FGSM (fast) or AutoAttack variants (stronger but slower)
-4. **Choose the model to attack**: by default the image is attacked on the *standard* model and then shown to the robust model (a transfer attack, which is a weak test for the robust model). Choose *white-box* to attack the selected robust model itself, which is the meaningful robustness test
-5. **Adjust Attack Strength**: Use the epsilon slider (0.0 to 0.1, default 0.031 ≈ 8/255) to control perturbation intensity
+3. **Select Attack Method**: Choose between FGSM (fast) or AutoAttack variants (stronger but slower). On a CPU a warning appears under the menu as soon as you pick a slow one
+4. **Choose the model to attack**: by default the attack is computed on the selected robust model itself (*white-box*), which is the meaningful robustness test. Choose the *standard* model to attack that one instead and then show the image to the robust model (a transfer attack, a weak test for the robust model)
+5. **Adjust Attack Strength**: Use the epsilon slider, counted in 1/255 steps (0 to 26, default 8: the usual CIFAR-10 budget 8/255 ≈ 0.031), to control perturbation intensity
 6. **Run Attack**: Click the button to generate the adversarial example
-7. **Compare Results**: View upscaled visualizations and predictions from both standard and robust models
+7. **Compare Results**: View the original (the 32×32 image the models actually see) next to the attacked image and the noise, and the predictions from both standard and robust models
 
 ## How It Works
 
@@ -158,12 +159,26 @@ The models classify images into 10 categories:
 - Ship
 - Truck
 
+## Example images
+
+The `examples/` folder holds eight CIFAR-10 test images (airplane, automobile, cat, dog, frog, horse, ship, truck) that the page offers under the upload box. They are 32×32 PNG files named `<class number>_<class name>.png`, copied from the CIFAR-10 sample images that ship with [Foolbox](https://github.com/bethgelab/foolbox) (MIT license). Foolbox bundles only 20 of them, so bird and deer are missing. Every PNG in the folder is offered, so you can add your own 32×32 pictures.
+
+`tools/make_examples.py` writes the first test image of each class from the official data. It needs internet: the first run downloads CIFAR-10 (about 170 MB) into `./data`.
+
+```bash
+python tools/make_examples.py          # adds the classes that have no file yet (bird, deer)
+python tools/make_examples.py --check  # compares every file with the official test set
+python tools/make_examples.py --force  # rewrites every file from the official data
+```
+
+CIFAR-10: A. Krizhevsky, *Learning Multiple Layers of Features from Tiny Images*, 2009.
+
 ## Configuration
 
 Key parameters:
 
 - `DEVICE`: Auto-detects CUDA/CPU
-- `epsilon`: Attack strength (0.0 - 0.1, default 0.031 ≈ 8/255)
+- `epsilon`: Attack strength in 1/255 steps (0 - 26, default 8 ≈ 0.031)
 - Noise amplification: 50x for visualization
 - Image size: 32×32 (CIFAR-10 standard)
 - Attack methods: FGSM, APGD-CE, APGD-DLR, FAB, Square, APGD-T, FAB-T
@@ -174,6 +189,8 @@ Key parameters:
 Adversarial-Training-Demo/
 ├── app.py              # Main Gradio application
 ├── evaluate.py         # Clean and robust accuracy of all models (options, resumable) -> evaluation_result.csv / .md
+├── examples/           # Eight CIFAR-10 test images offered as one-click examples
+├── tools/              # make_examples.py: add the missing example images, or check them against CIFAR-10
 ├── notebooks/          # evaluate_colab.ipynb: run the evaluation on a Colab GPU
 ├── tests/              # Tests with tiny stand-in models (no weights needed)
 ├── requirements.txt    # Dependencies
@@ -243,9 +260,9 @@ The tests use small stand-in networks, so they check the attack code, the output
 
 ### Attack Parameters
 
-- **Epsilon Range**: 0.00 - 0.10
-- **Default Epsilon**: 0.031 ≈ 8/255 (the usual CIFAR-10 L-inf budget)
-- **Step Size**: 0.001
+- **Epsilon Range**: 0 - 26 in 1/255 steps (up to about 0.10)
+- **Default Epsilon**: 8/255 ≈ 0.031 (the usual CIFAR-10 L-inf budget)
+- **Step Size**: 1/255 (one pixel level)
 - **Threat Model**: Linf (infinity norm)
 - **Target Dataset**: CIFAR-10
 - **Attack Speed**: FGSM is near-instant; AutoAttack variants take longer (seconds on GPU, more on CPU and for the large models)
