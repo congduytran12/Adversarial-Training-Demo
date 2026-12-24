@@ -9,6 +9,7 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import evaluate  # noqa: E402
+import fast_at  # noqa: E402
 
 
 class TinyNet(nn.Module):
@@ -96,3 +97,35 @@ def test_a_model_that_cannot_load_is_skipped(data, tmp_path):
 def test_unknown_names_are_rejected():
     with pytest.raises(SystemExit):
         evaluate.parse_names("Nope", evaluate.MODELS, "model")
+
+
+def test_the_own_model_is_in_the_default_list_only_when_its_weights_exist(tmp_path):
+    assert evaluate.choose_models(None, str(tmp_path)) == list(evaluate.MODELS)
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(tmp_path / fast_at.WEIGHTS_FILE))
+    assert evaluate.choose_models(None, str(tmp_path)) == list(evaluate.MODELS) + [fast_at.DISPLAY_NAME]
+
+
+def test_both_own_models_are_listed_in_the_order_of_the_registry(tmp_path):
+    for _, file_name in fast_at.OWN_MODELS.values():
+        fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(tmp_path / file_name))
+    own = [name for name, _ in fast_at.OWN_MODELS.values()]
+    assert evaluate.choose_models(None, str(tmp_path)) == list(evaluate.MODELS) + own
+    assert evaluate.choose_models(",".join(reversed(own)), str(tmp_path)) == list(reversed(own))
+
+
+def test_models_can_be_named_including_the_own_one(tmp_path):
+    names = f"Standard,{fast_at.DISPLAY_NAME}"
+    assert evaluate.choose_models(names, str(tmp_path)) == ["Standard", fast_at.DISPLAY_NAME]
+    with pytest.raises(SystemExit):
+        evaluate.choose_models("Standard,Nope", str(tmp_path))
+
+
+def test_the_own_model_can_be_attacked_and_tabled_like_the_others(tmp_path):
+    torch.manual_seed(0)
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(tmp_path / "w.pt"))
+    x = torch.rand(6, 3, 32, 32)
+    y = fast_at.load_checkpoint(str(tmp_path / "w.pt"))(x).argmax(1)
+    evaluate.run_evaluation([fast_at.DISPLAY_NAME], ["FGSM"], x, y, 0.2, 3, str(tmp_path / "runs"), "cpu",
+                            lambda name: fast_at.load_checkpoint(str(tmp_path / "w.pt")), log=lambda *_: None)
+    row = evaluate.build_table([fast_at.DISPLAY_NAME], ["FGSM"], str(tmp_path / "runs"))[0]
+    assert row["Clean"] == 100.0 and row["FGSM"] <= 100 and row[evaluate.WORST] == row["FGSM"]
