@@ -15,6 +15,8 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision import transforms
 
+import fast_at
+
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 MODEL_DIR = os.environ.get("MODEL_DIR", "./models")  # RobustBench downloads weights here
 EXAMPLES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")  # CIFAR-10 sample images (PNG)
@@ -50,15 +52,48 @@ MAX_EPSILON_255 = 26  # about 0.1, where the old 0-0.1 slider ended
 
 CURVE_EPSILONS_255 = (0, 1, 2, 4, 6, 8, 12, 16)
 
+# The models trained with train_fast_at.py are offered as more robust models once their weights file is in MODEL_DIR.
+# The FGSM-RS one is also offered when OWN_MODEL_URL (an https address; OWN_MODEL_SHA256 optionally checks the file)
+# says where to fetch it from.
+OWN_PREFIX = "own:"  # load_cifar_model names for these models are OWN_PREFIX + file name; RobustBench names have no "own:"
+OWN_MODEL = OWN_PREFIX + fast_at.WEIGHTS_FILE
+
 _MODELS = {}
 
 
+def own_model_available():
+    """Is the FGSM-RS model there, or fetchable? (The other own models are only ever read from MODEL_DIR.)"""
+    return os.path.exists(os.path.join(MODEL_DIR, fast_at.WEIGHTS_FILE)) or bool(os.environ.get("OWN_MODEL_URL"))
+
+
+def model_choices():
+    """{name in the menu: name for load_cifar_model}: the RobustBench models, plus the models trained here that are there."""
+    choices = dict(MODEL_CHOICES)
+    present = fast_at.own_models_in(MODEL_DIR)
+    for name, file_name in fast_at.OWN_MODELS.values():
+        if name in present or (file_name == fast_at.WEIGHTS_FILE and own_model_available()):
+            choices[name] = OWN_PREFIX + file_name
+    return choices
+
+
+def load_own_model(file_name):
+    path = os.path.join(MODEL_DIR, file_name)
+    if not os.path.exists(path):
+        print(f"Fetching the weights {file_name}...")
+        fast_at.download_weights(os.environ["OWN_MODEL_URL"], path, os.environ.get("OWN_MODEL_SHA256"))
+    return fast_at.load_checkpoint(path)
+
+
 def load_cifar_model(name):
-    """Load (and cache) a RobustBench CIFAR-10 Linf model; weights download on first use."""
+    """Load (and cache) a CIFAR-10 Linf model: a RobustBench one (weights download on first use) or one trained here."""
     if name not in _MODELS:
-        from robustbench.utils import load_model  # imported lazily: heavy and needs network
-        print(f"Loading {name}...")
-        model = load_model(model_name=name, model_dir=MODEL_DIR, dataset="cifar10", threat_model="Linf")
+        if name.startswith(OWN_PREFIX):
+            print(f"Loading {name[len(OWN_PREFIX):]}...")
+            model = load_own_model(name[len(OWN_PREFIX):])
+        else:
+            from robustbench.utils import load_model  # imported lazily: heavy and needs network
+            print(f"Loading {name}...")
+            model = load_model(model_name=name, model_dir=MODEL_DIR, dataset="cifar10", threat_model="Linf")
         _MODELS[name] = model.to(DEVICE).eval()
     return _MODELS[name]
 
@@ -178,7 +213,7 @@ def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_ta
 
     clean = preprocess(image)
     standard = load_cifar_model("Standard")
-    robust = load_cifar_model(MODEL_CHOICES[robust_model_choice])
+    robust = load_cifar_model(model_choices()[robust_model_choice])
     victim = robust if attack_target == TARGET_ROBUST else standard
 
     # No ground truth for uploads: attack the victim's own prediction.
@@ -238,7 +273,7 @@ def run_curve(image, robust_model_choice):
         raise gr.Error("Please upload an image first.")
     clean = preprocess(image)
     models = {"Standard": load_cifar_model("Standard"),
-              "Robust": load_cifar_model(MODEL_CHOICES[robust_model_choice])}
+              "Robust": load_cifar_model(model_choices()[robust_model_choice])}
     return curve_rows(models, clean)
 
 
@@ -259,7 +294,7 @@ def build_demo():
                 if examples:  # click one to fill the box above; nothing runs until "Run Attack"
                     gr.Examples(examples=[[path] for path in examples], inputs=[input_img],
                                 label="Or start from a CIFAR-10 test image", examples_per_page=len(examples))
-                model_dropdown = gr.Dropdown(choices=list(MODEL_CHOICES), value="Bartoldson2024 WRN-94-16",
+                model_dropdown = gr.Dropdown(choices=list(model_choices()), value="Bartoldson2024 WRN-94-16",
                                              label="Select Robust Model")
                 attack_dropdown = gr.Dropdown(choices=list(ATTACK_CHOICES), value=DEFAULT_ATTACK,
                                               label="Select Attack Method")
@@ -310,6 +345,13 @@ def build_demo():
             - The first run of each model downloads its weights (large for the WRN-94-16 models).
             """
         )
+
+        if len(model_choices()) > len(MODEL_CHOICES):
+            gr.Markdown(
+                "**Own …PreActResNet-18** models were trained for this project (FGSM from a random start, Wong et al. "
+                "2020, or PGD for comparison) in minutes to hours on one GPU. They are far smaller than the RobustBench "
+                "models, so expect them to resist less; the README has their measured numbers."
+            )
 
         run_btn.click(
             fn=run_attack,

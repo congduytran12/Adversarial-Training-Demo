@@ -10,6 +10,8 @@ evaluation_result.md. "Worst case" is the share of images that every attack that
 fool, which is the number that matters for robustness.
 
 Attacks are applied to the model that is being evaluated (white-box), with the Linf threat model.
+The models that train_fast_at.py wrote into --model-dir (models/fgsm_rs_preact_resnet18.pt, models/pgd_preact_resnet18.pt)
+are part of the table too.
 """
 import argparse
 import csv
@@ -20,12 +22,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+import fast_at
+
 MODELS = {
     "Standard": "Standard",
     "Bartoldson2024 WRN-94-16": "Bartoldson2024Adversarial_WRN-94-16",
     "Amini2024 MeanSparse WRN-94-16": "Amini2024MeanSparse_S-WRN-94-16",
     "Bartoldson2024 WRN-82-8": "Bartoldson2024Adversarial_WRN-82-8",
 }
+OWN = {name: file_name for name, file_name in fast_at.OWN_MODELS.values()}  # models from train_fast_at.py: file in --model-dir
 ATTACKS = {
     "FGSM": "fgsm",
     "APGD-CE": "apgd-ce",
@@ -157,19 +162,28 @@ def parse_names(text, allowed, what):
     return names
 
 
+def choose_models(text, model_dir):
+    """The models to evaluate: the ones named in `text`, or by default the RobustBench models plus the ones from
+    train_fast_at.py whose weights file is in model_dir."""
+    if text:
+        return parse_names(text, {**MODELS, **OWN}, "model")
+    return list(MODELS) + list(fast_at.own_models_in(model_dir))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--n", type=int, default=1000, help="number of CIFAR-10 test images (default 1000)")
     ap.add_argument("--eps", type=float, default=8, help="Linf budget in units of 1/255 (default 8)")
     ap.add_argument("--batch-size", type=int, default=32)
-    ap.add_argument("--models", help="comma-separated names, default all: " + ", ".join(MODELS))
+    ap.add_argument("--models", help="comma-separated names, default all: " + ", ".join(MODELS) + "; the models of "
+                    "train_fast_at.py (" + ", ".join(OWN) + ") are included by default when their weights are in --model-dir")
     ap.add_argument("--attacks", help="comma-separated names, default all: " + ", ".join(ATTACKS))
     ap.add_argument("--out", default="evaluation_runs", help="folder for per-result files (resume)")
     ap.add_argument("--model-dir", default=os.environ.get("MODEL_DIR", "./models"))
     ap.add_argument("--data-dir", default="./data")
     args = ap.parse_args(argv)
 
-    model_names = parse_names(args.models, MODELS, "model")
+    model_names = choose_models(args.models, args.model_dir)
     attack_names = parse_names(args.attacks, ATTACKS, "attack")
     epsilon = args.eps / 255
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -178,11 +192,14 @@ def main(argv=None):
     from robustbench.data import load_cifar10
     from robustbench.utils import load_model
 
+    def load(name):
+        if name in OWN:
+            return fast_at.load_checkpoint(os.path.join(args.model_dir, OWN[name]))
+        return load_model(model_name=MODELS[name], model_dir=args.model_dir, dataset="cifar10", threat_model="Linf")
+
     x, y = load_cifar10(n_examples=args.n, data_dir=args.data_dir)
     out = os.path.join(args.out, f"n{args.n}_eps{args.eps:g}")
-    run_evaluation(model_names, attack_names, x, y, epsilon, args.batch_size, out, device,
-                   lambda name: load_model(model_name=MODELS[name], model_dir=args.model_dir,
-                                           dataset="cifar10", threat_model="Linf"))
+    run_evaluation(model_names, attack_names, x, y, epsilon, args.batch_size, out, device, load)
     rows = build_table(model_names, attack_names, out)
     print("\n" + write_table(rows, attack_names, args.n, epsilon))
     print("\nWritten: evaluation_result.csv, evaluation_result.md")

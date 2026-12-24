@@ -15,6 +15,7 @@ This demo implements multiple adversarial attack methods including **FGSM** and 
   - Bartoldson2024 WRN-94-16
   - Amini2024 MeanSparse WRN-94-16
   - Bartoldson2024 WRN-82-8
+- **Your own model (optional)**: a PreAct ResNet-18 trained here with fast adversarial training, added to the menu when its weights file exists (see [Train your own robust model](#train-your-own-robust-model))
 
 The application allows users to upload images, select attack methods, adjust attack strength, and visualize how different models respond to adversarial perturbations.
 
@@ -28,6 +29,7 @@ The application allows users to upload images, select attack methods, adjust att
 - Strength curve: FGSM at eight strengths against each model on its own, plotting how sure it stays of its original answer
 - Support for custom image uploads (auto-resized to 32x32 for CIFAR-10), or one click on a CIFAR-10 test image (see [Example images](#example-images))
 - A warning under the attack menu, before you run, when the chosen attack is slow on a CPU
+- `train_fast_at.py` trains a robust PreAct ResNet-18 in minutes on one GPU (FGSM from a random start, with a check for catastrophic overfitting), and `evaluate.py` measures it with AutoAttack next to the others
 - Docker Hub deployment for easy access
 
 ## Installation
@@ -143,6 +145,8 @@ Where:
 - **Amini2024 MeanSparse**: Sparse neural network approach
 - **Bartoldson2024 WRN-82-8**: Lighter wide ResNet variant
 
+**Own models** (optional, from [`train_fast_at.py`](#train-your-own-robust-model)): *Own FGSM-RS PreActResNet-18* and *Own PGD-AT PreActResNet-18*. They appear in the menu when `models/fgsm_rs_preact_resnet18.pt` or `models/pgd_preact_resnet18.pt` exists. They are small (11 million weights) and trained on CIFAR-10 alone, so expect less robustness than the RobustBench models above.
+
 These models are much harder to fool than the standard model, but they are not immune: robust accuracy on CIFAR-10 at eps = 8/255 is far below clean accuracy (see the RobustBench leaderboard for each model's numbers).
 
 ## CIFAR-10 Classes
@@ -178,6 +182,8 @@ CIFAR-10: A. Krizhevsky, *Learning Multiple Layers of Features from Tiny Images*
 Key parameters:
 
 - `DEVICE`: Auto-detects CUDA/CPU
+- `MODEL_DIR`: where the weights are looked for and downloaded (default `./models`)
+- `OWN_MODEL_URL` (optional): an `https://` address of `fgsm_rs_preact_resnet18.pt`; the demo fetches it into `MODEL_DIR` the first time the model is used if the file is not there, and offers the model in the menu. `OWN_MODEL_SHA256` (optional) makes it refuse a file with another SHA-256. Only the tensors in the file are read, never code.
 - `epsilon`: Attack strength in 1/255 steps (0 - 26, default 8 ≈ 0.031)
 - Noise amplification: 50x for visualization
 - Image size: 32×32 (CIFAR-10 standard)
@@ -188,10 +194,12 @@ Key parameters:
 ```
 Adversarial-Training-Demo/
 ├── app.py              # Main Gradio application
+├── fast_at.py          # PreAct ResNet-18, the fast-training attack and PGD check, reading and writing weights (shared)
+├── train_fast_at.py    # Train your own robust model (FGSM from a random start, or PGD) -> models/*.pt and a log
 ├── evaluate.py         # Clean and robust accuracy of all models (options, resumable) -> evaluation_result.csv / .md
 ├── examples/           # Eight CIFAR-10 test images offered as one-click examples
 ├── tools/              # make_examples.py: add the missing example images, or check them against CIFAR-10
-├── notebooks/          # evaluate_colab.ipynb: run the evaluation on a Colab GPU
+├── notebooks/          # evaluate_colab.ipynb: run the evaluation on a Colab GPU; train_fast_at_colab.ipynb: train and evaluate your own model
 ├── tests/              # Tests with tiny stand-in models (no weights needed)
 ├── requirements.txt    # Dependencies
 ├── Dockerfile          # Docker configuration
@@ -239,6 +247,27 @@ Run with `notebooks/evaluate_colab.ipynb` on a Colab T4 GPU: the **first 200** C
 
 How to read it: with only 200 images the error is about +/-3 points, so the order of the three robust models is not settled. The "Worst case" column covers only these three attacks, so it is an upper bound on true robustness: the published AutoAttack numbers above (full test set, stronger attacks) are lower. MeanSparse is expected to look better here than under an attack that works around it (see the note above). Use `--n 1000` and all seven attacks for a firmer comparison.
 
+## Train your own robust model
+
+`train_fast_at.py` trains a PreAct ResNet-18 on CIFAR-10 with **fast adversarial training** ([Wong, Rice and Kolter, 2020](https://arxiv.org/abs/2001.03994)): every training batch is attacked with one FGSM step of size 1.25 x eps taken from a random point inside the eps-ball, instead of the 7-10 steps of PGD adversarial training, so it costs about as much as two ordinary training passes. It needs a GPU (on a CPU one epoch takes hours); `notebooks/train_fast_at_colab.ipynb` runs the training and the evaluation on a free Colab T4 and keeps everything in Drive.
+
+```bash
+python train_fast_at.py                                      # 15 epochs, eps = 8/255 -> models/fgsm_rs_preact_resnet18.pt
+python train_fast_at.py --epochs 1 --max-train-images 5000   # a quick check that everything runs
+python train_fast_at.py --method pgd                         # PGD adversarial training for comparison -> models/pgd_preact_resnet18.pt (about 4x slower)
+python evaluate.py --n 1000 --models "Standard,Own FGSM-RS PreActResNet-18" --attacks FGSM,APGD-CE,APGD-T,FAB-T,Square
+```
+
+What it does, and the choices that matter:
+
+- **Settings** follow the paper's CIFAR-10 setup: eps = 8/255, step 10/255, batch 128, SGD with momentum 0.9 and weight decay 5e-4, peak learning rate 0.2. The cyclic learning rate rises to its peak at 40% of the epochs and falls to 0 (`--peak`). Mixed precision is used on a GPU only (the loss scaler also guards the attack's gradient). Data augmentation is a random crop (zero padding 4) and a horizontal flip, done on the GPU.
+- **Catastrophic overfitting.** With this step size FGSM training works at eps = 8/255, but only just: [Andriushchenko and Flammarion (2020)](https://arxiv.org/abs/2007.02617) find that 1.25 x eps extends the working range of FGSM training only up to about eps = 9/255, and the paper itself describes the failure as robust accuracy falling to about 0 within a few epochs. So 1,000 images are taken out of the training set (the model trains on the other 49,000) and after every epoch the model is attacked with PGD-10 on them. The checkpoint with the best such accuracy is the one kept, and training stops if that accuracy falls below half of its best value (once the best is at least 15%).
+- **No test-set leakage.** The test set is used once, after the checkpoint is chosen, for a quick PGD-20 / clean check printed at the end. The table that counts comes from `evaluate.py` with the AutoAttack attacks, on the first N test images, white-box, Linf.
+- **Not covered:** TRADES, learning-rate warm restarts, extra data, and resuming a stopped training run.
+- **Using the model.** Put the `.pt` file into `models/` next to `app.py` (or host it, for example as a release asset, and set `OWN_MODEL_URL`, optionally with `OWN_MODEL_SHA256`). The demo then offers it in the robust-model menu and `evaluate.py` includes it in the table. The file is about 45 MB, so it is git-ignored; the Docker image does not contain it either (mount `models/` or use `OWN_MODEL_URL`).
+
+For scale: the paper reports roughly 46% accuracy under its strongest PGD (50 steps, 10 restarts) at eps = 8/255, with about 84% clean accuracy, for this setting. A run here will not match that exactly (other hardware, seed and library versions, and AutoAttack is a stronger test than PGD), and the RobustBench models above are far more robust: they are much larger and were trained with 300M extra synthetic images. Results of a run of this repo are not in this README yet: they need the GPU run, and the table the notebook prints will be added here once it exists.
+
 ## Tests
 
 ```bash
@@ -246,7 +275,7 @@ pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-The tests use small stand-in networks, so they check the attack code, the output format and the UI wiring, not the pre-trained models.
+The tests use small stand-in networks and tiny random data on a CPU, so they check the attack code, the training loop, the output format and the UI wiring, not the pre-trained models and not what a real training run reaches. The GPU and mixed-precision path is only exercised by a real run (see the notebook).
 
 ## Technical Details
 
@@ -282,6 +311,8 @@ docker pull congduytran12/adversarial-training-demo
 - [AutoAttack: Reliable adversarial robustness evaluation](https://github.com/fra31/auto-attack)
 - [Carmon et al., 2019 - Unlabeled Data Improves Adversarial Robustness](https://arxiv.org/abs/1905.13736)
 - [Goodfellow et al., 2014 - Explaining and Harnessing Adversarial Examples](https://arxiv.org/abs/1412.6572)
+- [Wong, Rice and Kolter, 2020 - Fast is better than free: Revisiting adversarial training](https://arxiv.org/abs/2001.03994)
+- [Andriushchenko and Flammarion, 2020 - Understanding and Improving Fast Adversarial Training](https://arxiv.org/abs/2007.02617)
 
 ## Contributing
 
