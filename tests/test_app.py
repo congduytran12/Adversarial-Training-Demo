@@ -1,8 +1,11 @@
 """Logic tests with tiny stand-in models (no RobustBench weights or network needed)."""
 import ast
 import inspect
+import io
 import os
+import shutil
 import sys
+import types
 
 import gradio as gr
 import numpy as np
@@ -494,29 +497,130 @@ def test_the_own_model_is_read_from_its_file_and_cached(model_dir, monkeypatch):
     assert model.width == 4 and not model.training and app.load_cifar_model(app.OWN_MODEL) is model
 
 
-def test_a_missing_file_is_fetched_from_the_address_once(model_dir, monkeypatch):
+def test_a_missing_file_is_fetched_from_the_address_once(model_dir, monkeypatch, tmp_path_factory):
     monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    original = tmp_path_factory.mktemp("original")
+    write_own_weights(original)
+    digest = fast_at.sha256_of(str(original / fast_at.WEIGHTS_FILE))
     monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
-    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    monkeypatch.setenv("OWN_MODEL_SHA256", digest)
     calls = []
 
     def fake_download(url, path, sha256=None, **kwargs):
-        calls.append((url, sha256))
-        write_own_weights(model_dir)
+        calls.append((url, sha256, kwargs.get("validate")))
+        shutil.copy(original / fast_at.WEIGHTS_FILE, path)
 
     monkeypatch.setattr(fast_at, "download_weights", fake_download)
-    app.load_cifar_model(app.OWN_MODEL)
+    first = app.load_cifar_model(app.OWN_MODEL)
     app._MODELS.clear()
-    app.load_cifar_model(app.OWN_MODEL)  # the file is there now: no second download
-    assert calls == [("https://example.org/w.pt", "ab" * 32)]
+    app.load_cifar_model(app.OWN_MODEL)  # the file is there now (and has the right hash): no second download
+    assert calls == [("https://example.org/w.pt", digest, fast_at.load_checkpoint)] and first.width == 4
 
 
-def test_an_attack_on_the_own_model_runs_like_on_any_other(model_dir):
+def test_a_download_is_checked_as_a_checkpoint_before_it_is_kept(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    buffer = io.BytesIO()
+    torch.save({"hello": 1}, buffer)
+    monkeypatch.setattr(fast_at, "open_https", lambda url, timeout=None: io.BytesIO(buffer.getvalue()))
+    with pytest.raises(ValueError, match="not a checkpoint"):
+        app.load_cifar_model(app.OWN_MODEL)
+    assert os.listdir(model_dir) == []  # nothing is left that would be read as the weights next time
+    assert not app._MODELS
+
+
+def test_a_file_that_does_not_have_the_configured_hash_is_refused_even_if_it_was_there_before(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
     write_own_weights(model_dir)
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    with pytest.raises(ValueError, match="SHA-256"):
+        app.load_cifar_model(app.OWN_MODEL)
+    assert not app._MODELS
+    monkeypatch.setenv("OWN_MODEL_SHA256", fast_at.sha256_of(str(model_dir / fast_at.WEIGHTS_FILE)).upper())
+    assert app.load_cifar_model(app.OWN_MODEL).width == 4
+
+
+def test_the_hash_and_the_address_belong_to_the_main_file_only(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    monkeypatch.setattr(fast_at, "download_weights", lambda *a, **k: pytest.fail("only the main file is downloaded"))
+    pgd = "pgd_preact_resnet18.pt"
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / pgd))
+    assert app.load_cifar_model(app.OWN_PREFIX + pgd).width == 4  # the hash of the other file does not apply to it
+    (model_dir / pgd).unlink()
+    app._MODELS.clear()
+    with pytest.raises(FileNotFoundError, match="can only fetch"):
+        app.load_cifar_model(app.OWN_PREFIX + pgd)
+
+
+def test_a_missing_main_file_without_an_address_says_what_to_set(model_dir):
+    with pytest.raises(FileNotFoundError, match="OWN_MODEL_URL is not set"):
+        app.load_own_model(fast_at.WEIGHTS_FILE)
+
+
+def test_a_weights_file_that_was_replaced_is_loaded_again(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    path = model_dir / fast_at.WEIGHTS_FILE
+    write_own_weights(model_dir)
+    first = app.load_cifar_model(app.OWN_MODEL)
+    assert app.load_cifar_model(app.OWN_MODEL) is first  # nothing changed: the same object
+    # train_fast_at.py writes a new file in place of the old one: another seed, so the same size but other numbers
+    torch.manual_seed(7)
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(path))
+    stamp = path.stat().st_mtime_ns + 5_000_000_000
+    os.utime(path, ns=(stamp, stamp))  # a file system with a coarse clock could give both files the same time
+    second = app.load_cifar_model(app.OWN_MODEL)
+    assert second is not first and not torch.equal(first.conv1.weight, second.conv1.weight)
+    assert app.load_cifar_model(app.OWN_MODEL) is second
+    # a wider network has another size
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=8), str(path))
+    assert app.load_cifar_model(app.OWN_MODEL).width == 8
+
+
+def test_a_robustbench_model_is_cached_by_name(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    loads = []
+    fake_module = types.ModuleType("robustbench.utils")
+
+    def load_model(model_name, model_dir, dataset, threat_model):
+        loads.append(model_name)
+        return TinyNet(3)
+
+    fake_module.load_model = load_model
+    monkeypatch.setitem(sys.modules, "robustbench", types.ModuleType("robustbench"))
+    monkeypatch.setitem(sys.modules, "robustbench.utils", fake_module)
+    first = app.load_cifar_model("Standard")
+    assert app.load_cifar_model("Standard") is first and loads == ["Standard"]
+
+
+def own_models_are_real(monkeypatch):
+    """Let the models trained here be read from their files, as in the app; the stand-ins of the autouse fixture stay
+    for the other names."""
+    stand_in = app.load_cifar_model
+    monkeypatch.setattr(app, "load_cifar_model",
+                        lambda name: REAL_LOAD_CIFAR_MODEL(name) if name.startswith(app.OWN_PREFIX) else stand_in(name))
+
+
+def test_an_attack_on_the_own_model_runs_like_on_any_other(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    own_models_are_real(monkeypatch)
+    seen = []
+    real = app.fgsm_attack
+
+    def spy(model, x, y, eps):
+        seen.append(model)
+        return real(model, x, y, eps)
+
+    monkeypatch.setattr(app, "fgsm_attack", spy)
     out = app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)")
     assert len(out) == 6 and "Robust model" in out[5]
+    assert len(seen) == 1 and isinstance(seen[0], fast_at.PreActResNet) and seen[0].width == 4  # the model from the file
+    seen.clear()
     curve = app.run_curve(sample_image(), fast_at.DISPLAY_NAME)
     assert set(curve["Model"]) == {"Standard", "Robust"}
+    own = [m for m in seen if isinstance(m, fast_at.PreActResNet)]
+    assert own and all(m.width == 4 for m in own) and len(own) < len(seen)  # the curve attacked both models
 
 
 def test_the_page_builds_with_and_without_the_own_model(model_dir):

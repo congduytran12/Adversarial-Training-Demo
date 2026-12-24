@@ -136,3 +136,57 @@ def test_pgd_training_runs_too(tmp_path):
 def test_a_quick_check_can_use_fewer_training_images(tmp_path):
     T.run(small_args(tmp_path, "--max-train-images", "20", "--no-final-eval"), random_data())
     assert torch.load(tmp_path / "m.pt", weights_only=True)["meta"]["training_images"] == 20
+
+
+@pytest.mark.parametrize("width", ["0", "-4", str(fast_at.MAX_WIDTH + 1)])
+def test_a_width_that_could_not_be_loaded_again_is_refused(width, capsys):
+    with pytest.raises(SystemExit):
+        T.parse_args(["--width", width])
+    assert "--width" in capsys.readouterr().err
+
+
+def test_the_narrowest_and_the_widest_allowed_networks_are_accepted():
+    assert T.parse_args(["--width", "1"]).width == 1
+    assert T.parse_args(["--width", str(fast_at.MAX_WIDTH)]).width == fast_at.MAX_WIDTH
+    assert T.parse_args([]).width == 64  # PreAct ResNet-18, the default, is well inside the range
+
+
+@pytest.mark.parametrize("count", ["0", "-5", "8", "15"])
+def test_a_quick_check_needs_at_least_one_whole_batch(count, capsys):
+    with pytest.raises(SystemExit):
+        T.parse_args(["--max-train-images", count, "--batch-size", "16"])
+    assert "--max-train-images" in capsys.readouterr().err
+    assert T.parse_args(["--max-train-images", "16", "--batch-size", "16"]).max_train_images == 16
+
+
+def test_training_refuses_a_training_set_that_is_smaller_than_one_batch(tmp_path):
+    # 20 images: 10 are kept out for the monitor, 10 are left for training, and a batch is 16 images
+    with pytest.raises(ValueError, match="fewer than one batch of 16"):
+        T.run(small_args(tmp_path, "--no-final-eval"), random_data(n_train=20))
+    assert os.listdir(tmp_path) == []  # nothing was written, so no checkpoint of a model that was never trained
+
+
+def test_an_epoch_without_a_whole_batch_says_so_instead_of_dividing_by_zero(tmp_path):
+    model = fast_at.preact_resnet18(width=4)
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
+    x, y = torch.zeros(5, 3, 32, 32, dtype=torch.uint8), torch.zeros(5, dtype=torch.long)
+    with pytest.raises(ValueError, match="fewer than one batch of 16"):
+        T.train_epoch(model, optimizer, x, y, 0, small_args(tmp_path), fast_at.Amp("cpu", False), 8 / 255, 10 / 255, 1)
+
+
+def test_the_checkpoint_and_the_log_of_a_run_carry_the_same_run_id(tmp_path):
+    log = T.run(small_args(tmp_path), random_data())
+    saved = json.load(open(tmp_path / "m_log.json"))
+    meta = torch.load(tmp_path / "m.pt", weights_only=True)["meta"]
+    assert log["run_id"] == saved["run_id"] == meta["run_id"] and len(log["run_id"]) == 12
+    again = T.run(small_args(tmp_path), random_data())
+    assert again["run_id"] != log["run_id"]  # a second run writing the same files can be told apart
+
+
+def test_the_log_is_written_in_one_step(tmp_path):
+    path = tmp_path / "log.json"
+    T.write_json_atomically(str(path), {"a": 1})
+    assert json.loads(path.read_text()) == {"a": 1} and os.listdir(tmp_path) == ["log.json"]
+    with pytest.raises(TypeError):  # the second write fails after it has begun
+        T.write_json_atomically(str(path), {"b": object()})
+    assert json.loads(path.read_text()) == {"a": 1} and os.listdir(tmp_path) == ["log.json"]
