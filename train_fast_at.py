@@ -20,7 +20,9 @@ Then run evaluate.py for the AutoAttack table.
 import argparse
 import json
 import os
+import tempfile
 import time
+import uuid
 
 import numpy as np
 import torch
@@ -97,10 +99,15 @@ def parse_args(argv=None):
     ap.add_argument("--device", default="auto")
     ap.add_argument("--data-dir", default="./data")
     ap.add_argument("--out", default=None, help="checkpoint file (default: models/fgsm_rs_preact_resnet18.pt, or "
-                    "models/pgd_preact_resnet18.pt for --method pgd; MODEL_DIR instead of models/ if it is set)")
+                    "models/pgd_preact_resnet18.pt for --method pgd; MODEL_DIR instead of models/ if it is set). One file "
+                    "per run: two runs that write the same file replace each other's checkpoint and log")
     args = ap.parse_args(argv)
     if args.epochs < 1 or args.batch_size < 1 or args.monitor < 1:
         ap.error("--epochs, --batch-size and --monitor must be at least 1")
+    if not 1 <= args.width <= fast_at.MAX_WIDTH:
+        ap.error(f"--width must be from 1 to {fast_at.MAX_WIDTH} (a wider network could not be loaded again)")
+    if args.max_train_images is not None and args.max_train_images < args.batch_size:
+        ap.error("--max-train-images must be at least --batch-size: a smaller training set has no whole batch")
     if args.alpha is None:
         args.alpha = 1.25 * args.eps if args.method == "fgsm-rs" else 2.0
     if args.out is None:
@@ -113,6 +120,8 @@ def train_epoch(model, optimizer, x_train, y_train, epoch, args, amp, eps, alpha
     model.train()
     device = x_train.device
     batches = len(x_train) // args.batch_size
+    if batches == 0:  # the mean loss below would divide by zero
+        raise ValueError(f"{len(x_train)} training images are fewer than one batch of {args.batch_size}")
     order = torch.randperm(len(x_train), device=device)
     loss_sum = torch.zeros((), device=device)
     correct = torch.zeros((), device=device)
@@ -132,6 +141,19 @@ def train_epoch(model, optimizer, x_train, y_train, epoch, args, amp, eps, alpha
         correct += (out.argmax(1) == y).sum()
     seen = batches * args.batch_size
     return float(loss_sum) / seen, float(correct) / seen
+
+
+def write_json_atomically(path, data):
+    """Write `data` as JSON in one step: the earlier file stays until the new one is complete (a stopped run never
+    leaves half a file)."""
+    handle, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
 
 
 def evaluate_monitor(model, x, y, eps, amp):
@@ -156,6 +178,9 @@ def run(args, data=None):
         keep = keep[:args.max_train_images]
     x_train, y_train = x_all[keep].to(device), y_all[keep].to(device)
     x_mon, y_mon = x_all[monitor].to(device).float() / 255, y_all[monitor].to(device)
+    if len(x_train) < args.batch_size:  # an epoch would have no batch at all: nothing would be trained
+        raise ValueError(f"only {len(x_train)} training images are left ({len(x_mon)} are kept out to watch PGD accuracy), "
+                         f"fewer than one batch of {args.batch_size}: lower --batch-size or --monitor")
 
     eps, alpha = args.eps / 255, args.alpha / 255
     attack_steps = 1 if args.method == "fgsm-rs" else args.pgd_steps
@@ -166,7 +191,10 @@ def run(args, data=None):
           f"eps {args.eps:g}/255, step {args.alpha:g}/255, {args.epochs} epochs | device {device} | "
           f"mixed precision {'on' if amp.enabled else 'off'}", flush=True)
 
-    log = {"args": {k: v for k, v in vars(args).items()}, "epochs": [], "best_epoch": None, "stopped": None}
+    # run_id is written to the log and into every checkpoint of this run, so a log that was left by another run (or by an
+    # earlier one that stopped) can be told from the one that belongs to a checkpoint
+    log = {"run_id": uuid.uuid4().hex[:12], "args": {k: v for k, v in vars(args).items()}, "epochs": [],
+           "best_epoch": None, "stopped": None}
     best, best_state, history = -1.0, None, []
     for epoch in range(args.epochs):
         started = time.time()
@@ -181,7 +209,8 @@ def run(args, data=None):
         if pgd > best:
             best, log["best_epoch"] = pgd, epoch + 1
             best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-            fast_at.save_checkpoint(model, args.out, {"method": args.method, "epoch": epoch + 1, "monitor_pgd10": pgd})
+            fast_at.save_checkpoint(model, args.out, {"run_id": log["run_id"], "method": args.method, "epoch": epoch + 1,
+                                                      "monitor_pgd10": pgd})
         if has_collapsed(history):
             log["stopped"] = (f"catastrophic overfitting at epoch {epoch + 1}: held-out PGD-10 accuracy {pgd:.1%} "
                               f"after {best:.1%}; the checkpoint of epoch {log['best_epoch']} is kept")
@@ -191,7 +220,7 @@ def run(args, data=None):
     model.load_state_dict(best_state)
     model.eval()
     # the saved file holds the best epoch; write it once more with the final numbers in its notes
-    meta = {"method": args.method, "epochs_run": len(log["epochs"]), "epochs_planned": args.epochs,
+    meta = {"run_id": log["run_id"], "method": args.method, "epochs_run": len(log["epochs"]), "epochs_planned": args.epochs,
             "best_epoch": log["best_epoch"], "monitor_pgd10": best, "eps_255": args.eps, "alpha_255": args.alpha,
             "seed": args.seed, "training_images": len(x_train)}
     if not args.no_final_eval:
@@ -205,8 +234,7 @@ def run(args, data=None):
               "This is a quick check: run evaluate.py for the AutoAttack table.", flush=True)
     fast_at.save_checkpoint(model, args.out, meta)
     log_path = os.path.splitext(args.out)[0] + "_log.json"
-    with open(log_path, "w", encoding="utf-8") as f:
-        json.dump(log, f, indent=2)
+    write_json_atomically(log_path, log)
     print(f"Saved {args.out} and {log_path}", flush=True)
     return log
 

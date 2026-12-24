@@ -9,6 +9,8 @@ Images are tensors in [0, 1]; the network normalises them itself, like the Robus
 import hashlib
 import os
 import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -25,6 +27,7 @@ DISPLAY_NAME, WEIGHTS_FILE = OWN_MODELS["fgsm-rs"]  # the main one: the only one
 CIFAR_MEAN = (0.4914, 0.4822, 0.4465)
 CIFAR_STD = (0.2471, 0.2435, 0.2616)
 CHECKPOINT_FORMAT = 1
+MAX_WIDTH = 256  # the widest network that train_fast_at.py --width and load_checkpoint accept (64 is PreAct ResNet-18)
 
 
 class PreActBlock(nn.Module):
@@ -108,6 +111,10 @@ def perturb(model, x, y, eps, alpha, steps, amp=None):
 
     steps=1 with alpha = 1.25 * eps is FGSM with a random start (the fast training attack); steps=10 with
     alpha = eps / 4 is the usual PGD check. The model is used in whatever mode it is in.
+
+    With mixed precision the loss is scaled so that small float16 gradients do not vanish; if that makes the gradient
+    overflow, the step's gradient is taken again in full precision, so no pixel silently gets no step (a nan turned into
+    0 would make the attack weaker than it is meant to be).
     """
     amp = amp or Amp("cpu", False)
     delta = torch.empty_like(x).uniform_(-eps, eps)
@@ -117,7 +124,8 @@ def perturb(model, x, y, eps, alpha, steps, amp=None):
         with amp.autocast():
             loss = F.cross_entropy(model(x + delta), y)
         grad, = torch.autograd.grad(amp.scale(loss), delta)
-        # a scaled float16 gradient can overflow: nan becomes 0 (no step) and inf keeps its sign
+        if amp.enabled and not torch.isfinite(grad).all():
+            grad, = torch.autograd.grad(F.cross_entropy(model(x + delta), y), delta)
         delta = (delta.detach() + alpha * torch.nan_to_num(grad).sign()).clamp(-eps, eps)
         delta = (x + delta).clamp(0, 1) - x
     return (x + delta).detach()
@@ -172,7 +180,11 @@ def load_checkpoint(path, device="cpu"):
     data = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(data, dict) or data.get("format") != CHECKPOINT_FORMAT or "state_dict" not in data:
         raise ValueError(f"{path} is not a checkpoint written by train_fast_at.py")
-    model = preact_resnet18(width=int(data["width"]))
+    width = data.get("width")
+    if isinstance(width, bool) or not isinstance(width, int) or not 1 <= width <= MAX_WIDTH:
+        # checked before the network is built: the memory it needs grows with the square of the width
+        raise ValueError(f"{path}: the width of the network must be a whole number from 1 to {MAX_WIDTH}, not {width!r}")
+    model = preact_resnet18(width=width)
     model.load_state_dict(data["state_dict"])
     return model.to(device).eval()
 
@@ -187,18 +199,55 @@ def own_models_in(folder):
     return found
 
 
-def download_weights(url, path, sha256=None, max_bytes=300 * 2 ** 20, timeout=60):
-    """Fetch the weights from an https address into `path`. Nothing is left behind if the download or the check fails."""
+def sha256_of(path):
+    """The SHA-256 of a file, as lower-case hex."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_sha256(path, expected):
+    """Raise ValueError unless the file at `path` has the SHA-256 `expected` (hex, any case)."""
+    if sha256_of(path) != expected.strip().lower():
+        raise ValueError(f"{path} does not match the expected SHA-256")
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow redirects, but only to https addresses: the check of the first address would not cover a plain-http one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "redirected to an address that does not start with https://",
+                                         headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_https(url, timeout):
+    """The open response for an https address; a redirect has to lead to an https address as well."""
+    return urllib.request.build_opener(_HttpsOnlyRedirects).open(url, timeout=timeout)
+
+
+def download_weights(url, path, sha256=None, max_bytes=300 * 2 ** 20, timeout=60, deadline=600, validate=None):
+    """Fetch the weights from an https address into `path`. Nothing is left behind if the download or a check fails.
+
+    timeout: seconds that one read may wait for data. deadline: seconds the whole download may take (so a host that
+    sends a trickle of data cannot hold the caller for ever; it is checked after every read, so the download stops at most
+    `timeout` seconds after it). validate: a function that gets the path of the finished download and raises if the file
+    is no good (a hash that does not match, or not a checkpoint); the file is put at `path` only after it has passed."""
     if urllib.parse.urlparse(url).scheme != "https":
         raise ValueError("the address of the weights must start with https://")
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     handle, tmp = tempfile.mkstemp(dir=folder, suffix=".tmp")
-    digest, size = hashlib.sha256(), 0
+    digest, size, started = hashlib.sha256(), 0, time.monotonic()
     try:
-        with os.fdopen(handle, "wb") as out, urllib.request.urlopen(url, timeout=timeout) as response:
+        with os.fdopen(handle, "wb") as out, open_https(url, timeout) as response:
             while True:
-                chunk = response.read(1 << 20)
+                if time.monotonic() - started > deadline:
+                    raise TimeoutError(f"the download took longer than {deadline:g} seconds")
+                chunk = response.read1(1 << 16)  # one read of the socket at most, so that the deadline is checked often
                 if not chunk:
                     break
                 size += len(chunk)
@@ -208,6 +257,8 @@ def download_weights(url, path, sha256=None, max_bytes=300 * 2 ** 20, timeout=60
                 out.write(chunk)
         if sha256 and digest.hexdigest() != sha256.strip().lower():
             raise ValueError("the downloaded file does not match the expected SHA-256")
+        if validate is not None:
+            validate(tmp)
         os.replace(tmp, path)
     finally:
         if os.path.exists(tmp):

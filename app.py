@@ -77,25 +77,53 @@ def model_choices():
 
 
 def load_own_model(file_name):
+    """A model trained here, from MODEL_DIR. The main one (fgsm_rs_preact_resnet18.pt) is fetched from OWN_MODEL_URL when the
+    file is missing, and OWN_MODEL_SHA256 has to match that file whether it was fetched or was there already (both
+    variables describe this one file, so the other models are read as they are). A download is put in place only after it
+    has the right hash and loads as a checkpoint, so a bad address cannot leave a file behind that blocks the next try."""
     path = os.path.join(MODEL_DIR, file_name)
+    main_file = file_name == fast_at.WEIGHTS_FILE
+    expected = os.environ.get("OWN_MODEL_SHA256") if main_file else None
     if not os.path.exists(path):
+        url = os.environ.get("OWN_MODEL_URL") if main_file else None
+        if not url:
+            hint = "OWN_MODEL_URL is not set" if main_file else f"OWN_MODEL_URL can only fetch {fast_at.WEIGHTS_FILE}"
+            raise FileNotFoundError(f"{path} is missing and {hint}")
         print(f"Fetching the weights {file_name}...")
-        fast_at.download_weights(os.environ["OWN_MODEL_URL"], path, os.environ.get("OWN_MODEL_SHA256"))
+        fast_at.download_weights(url, path, expected, validate=fast_at.load_checkpoint)
+    elif expected:
+        fast_at.check_sha256(path, expected)
     return fast_at.load_checkpoint(path)
 
 
+def file_stamp(path):
+    """(size, modification time) of a file, which change when the file is replaced; None if there is no such file."""
+    try:
+        status = os.stat(path)
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns
+
+
 def load_cifar_model(name):
-    """Load (and cache) a CIFAR-10 Linf model: a RobustBench one (weights download on first use) or one trained here."""
-    if name not in _MODELS:
-        if name.startswith(OWN_PREFIX):
-            print(f"Loading {name[len(OWN_PREFIX):]}...")
-            model = load_own_model(name[len(OWN_PREFIX):])
-        else:
-            from robustbench.utils import load_model  # imported lazily: heavy and needs network
-            print(f"Loading {name}...")
-            model = load_model(model_name=name, model_dir=MODEL_DIR, dataset="cifar10", threat_model="Linf")
-        _MODELS[name] = model.to(DEVICE).eval()
-    return _MODELS[name]
+    """Load (and cache) a CIFAR-10 Linf model: a RobustBench one (weights download on first use) or one trained here.
+
+    A model trained here is cached together with the stamp of its weights file: when train_fast_at.py or a new download
+    replaces the file, the next call loads the new weights instead of the ones that the process had read before."""
+    own_path = os.path.join(MODEL_DIR, name[len(OWN_PREFIX):]) if name.startswith(OWN_PREFIX) else None
+    stamp = file_stamp(own_path) if own_path else None
+    if name in _MODELS and _MODELS[name][0] == stamp:
+        return _MODELS[name][1]
+    if own_path:
+        print(f"Loading {name[len(OWN_PREFIX):]}...")
+        model = load_own_model(name[len(OWN_PREFIX):])
+        stamp = stamp or file_stamp(own_path)  # a file that was not there before has just been fetched
+    else:
+        from robustbench.utils import load_model  # imported lazily: heavy and needs network
+        print(f"Loading {name}...")
+        model = load_model(model_name=name, model_dir=MODEL_DIR, dataset="cifar10", threat_model="Linf")
+    _MODELS[name] = (stamp, model.to(DEVICE).eval())
+    return _MODELS[name][1]
 
 
 def preprocess(image):
@@ -350,7 +378,7 @@ def build_demo():
             gr.Markdown(
                 "**Own …PreActResNet-18** models were trained for this project (FGSM from a random start, Wong et al. "
                 "2020, or PGD for comparison) in minutes to hours on one GPU. They are far smaller than the RobustBench "
-                "models, so expect them to resist less; the README has their measured numbers."
+                "models, so expect them to resist less. Measure one with `evaluate.py` (see the README)."
             )
 
         run_btn.click(

@@ -11,7 +11,9 @@ fool, which is the number that matters for robustness.
 
 Attacks are applied to the model that is being evaluated (white-box), with the Linf threat model.
 The models that train_fast_at.py wrote into --model-dir (models/fgsm_rs_preact_resnet18.pt, models/pgd_preact_resnet18.pt)
-are part of the table too.
+are part of the table too. Their weights are read from --model-dir only: OWN_MODEL_URL is for the demo, so copy the file
+there first. The results of such a model are filed under the SHA-256 of its weights file, so after training again (the file
+now holds other weights) the old results are not reused and the model is evaluated afresh.
 """
 import argparse
 import csv
@@ -80,16 +82,35 @@ def correct_mask(model, x, y, attack, epsilon, batch_size, device):
     return np.concatenate(parts)
 
 
-def _path(out, model_name, attack_name):
+def _path(out, model_name, attack_name, version=None):
+    """File of one result. `version` identifies the weights (a model whose weights can change, such as the models of
+    train_fast_at.py); a result is only found again for the same version."""
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in model_name)
-    return os.path.join(out, f"{safe}__{attack_name}.npy")
+    tag = f"@{version}" if version else ""
+    return os.path.join(out, f"{safe}{tag}__{attack_name}.npy")
 
 
-def run_evaluation(model_names, attack_names, x, y, epsilon, batch_size, out, device, load_model_fn, log=print):
-    """Evaluate every model on the clean images and on each attack, saving each result as it finishes."""
+def own_versions(model_names, model_dir):
+    """{name: version} for the models from train_fast_at.py among `model_names`: the start of the SHA-256 of the weights
+    file ('missing' if the file is not in model_dir). The RobustBench models have fixed weights and no version."""
+    versions = {}
+    for name in model_names:
+        if name in OWN:
+            path = os.path.join(model_dir, OWN[name])
+            versions[name] = fast_at.sha256_of(path)[:12] if os.path.exists(path) else "missing"
+    return versions
+
+
+def run_evaluation(model_names, attack_names, x, y, epsilon, batch_size, out, device, load_model_fn, log=print,
+                   versions=None):
+    """Evaluate every model on the clean images and on each attack, saving each result as it finishes.
+
+    versions: {model name: version of its weights}, see _path; the results of another version are not reused."""
+    versions = versions or {}
     os.makedirs(out, exist_ok=True)
     for model_name in model_names:
-        todo = [a for a in ["Clean"] + list(attack_names) if not os.path.exists(_path(out, model_name, a))]
+        version = versions.get(model_name)
+        todo = [a for a in ["Clean"] + list(attack_names) if not os.path.exists(_path(out, model_name, a, version))]
         if not todo:
             log(f"{model_name}: all done already")
             continue
@@ -108,21 +129,22 @@ def run_evaluation(model_names, attack_names, x, y, epsilon, batch_size, out, de
                 if device == "cuda":
                     torch.cuda.empty_cache()
                 continue
-            np.save(_path(out, model_name, attack_name), mask)
+            np.save(_path(out, model_name, attack_name, version), mask)
             log(f"{model_name} / {attack_name}: {100 * mask.mean():.2f}%  ({time.time() - start:.0f} s)")
         del model
         if device == "cuda":
             torch.cuda.empty_cache()
 
 
-def build_table(model_names, attack_names, out):
+def build_table(model_names, attack_names, out, versions=None):
     """Rows of accuracies in percent. A missing result is None; Worst case uses the attacks that exist."""
+    versions = versions or {}
     rows = []
     for model_name in model_names:
         row = {"Model": model_name}
         masks = []
         for name in ["Clean"] + list(attack_names):
-            path = _path(out, model_name, name)
+            path = _path(out, model_name, name, versions.get(model_name))
             mask = np.load(path) if os.path.exists(path) else None
             row[name] = None if mask is None else float(100 * mask.mean())
             if mask is not None and name != "Clean":
@@ -170,6 +192,15 @@ def choose_models(text, model_dir):
     return list(MODELS) + list(fast_at.own_models_in(model_dir))
 
 
+def load_own_model(name, model_dir):
+    """The model of train_fast_at.py called `name`, from its weights file in model_dir (OWN_MODEL_URL is not used here)."""
+    path = os.path.join(model_dir, OWN[name])
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{path} does not exist: evaluate.py reads the weights from --model-dir only "
+                                "(OWN_MODEL_URL is used by the demo), so put the file there")
+    return fast_at.load_checkpoint(path)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--n", type=int, default=1000, help="number of CIFAR-10 test images (default 1000)")
@@ -194,13 +225,14 @@ def main(argv=None):
 
     def load(name):
         if name in OWN:
-            return fast_at.load_checkpoint(os.path.join(args.model_dir, OWN[name]))
+            return load_own_model(name, args.model_dir)
         return load_model(model_name=MODELS[name], model_dir=args.model_dir, dataset="cifar10", threat_model="Linf")
 
     x, y = load_cifar10(n_examples=args.n, data_dir=args.data_dir)
     out = os.path.join(args.out, f"n{args.n}_eps{args.eps:g}")
-    run_evaluation(model_names, attack_names, x, y, epsilon, args.batch_size, out, device, load)
-    rows = build_table(model_names, attack_names, out)
+    versions = own_versions(model_names, args.model_dir)  # results are filed under the weights they were measured on
+    run_evaluation(model_names, attack_names, x, y, epsilon, args.batch_size, out, device, load, versions=versions)
+    rows = build_table(model_names, attack_names, out, versions)
     print("\n" + write_table(rows, attack_names, args.n, epsilon))
     print("\nWritten: evaluation_result.csv, evaluation_result.md")
 
