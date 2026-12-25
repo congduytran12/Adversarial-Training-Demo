@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir typing-extensions filelock networkx jinja2 fsspec
     pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY app.py fast_at.py ./
 COPY examples ./examples
 
 # RobustBench downloads model weights here on first use. Mount a volume to keep them between runs:

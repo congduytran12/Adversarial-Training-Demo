@@ -1,7 +1,11 @@
 """Logic tests with tiny stand-in models (no RobustBench weights or network needed)."""
+import ast
 import inspect
+import io
 import os
+import shutil
 import sys
+import types
 
 import gradio as gr
 import numpy as np
@@ -12,6 +16,9 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import app  # noqa: E402
+import fast_at  # noqa: E402
+
+REAL_LOAD_CIFAR_MODEL = app.load_cifar_model  # the autouse fixture below replaces it in every test
 
 
 class TinyNet(nn.Module):
@@ -387,12 +394,15 @@ def test_without_example_files_the_page_still_builds(monkeypatch):
 
 
 def copy_instructions(dockerfile_text):
-    """(source, destination) of every COPY line that is not a comment, without flags such as --chown."""
+    """(source, destination) of every COPY line that is not a comment, without flags such as --chown.
+
+    A line with several sources gives one pair for each of them.
+    """
     copies = []
     for line in dockerfile_text.splitlines():
         words = [w for w in line.split() if not w.startswith("--")]
-        if words and not words[0].startswith("#") and words[0].upper() == "COPY" and len(words) == 3:
-            copies.append((words[1].rstrip("/"), words[2].rstrip("/")))
+        if len(words) >= 3 and not words[0].startswith("#") and words[0].upper() == "COPY":
+            copies.extend((source.rstrip("/"), words[-1].rstrip("/")) for source in words[1:-1])
     return copies
 
 
@@ -406,3 +416,217 @@ def test_the_docker_image_gets_the_example_files():
 def test_a_commented_out_copy_line_does_not_count_as_copying_the_examples():
     assert copy_instructions("# COPY examples ./examples\nRUN echo COPY examples ./examples\n") == []
     assert copy_instructions("COPY --chown=1000 examples/ ./examples/") == [("examples", "./examples")]
+
+
+def local_modules_imported_by(path, root):
+    """Names of the modules next to `path` (files <name>.py in root) that the file imports."""
+    names = set()
+    for node in ast.walk(ast.parse(open(path, encoding="utf-8").read())):
+        if isinstance(node, ast.Import):
+            names |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    return sorted(n for n in names if n != "app" and os.path.exists(os.path.join(root, n + ".py")))
+
+
+def test_the_docker_image_gets_every_local_module_that_app_imports():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    copied = {source for source, _ in copy_instructions(open(os.path.join(root, "Dockerfile"), encoding="utf-8").read())}
+    modules = local_modules_imported_by(os.path.join(root, "app.py"), root)
+    assert "fast_at" in modules  # the check below would be empty if the import scan found nothing
+    assert "app.py" in copied and all(f"{name}.py" in copied for name in modules)
+
+
+def test_copy_lines_with_several_sources_are_read():
+    assert copy_instructions("COPY app.py fast_at.py ./\nCOPY --chown=1 examples/ ./examples/") == [
+        ("app.py", "."), ("fast_at.py", "."), ("examples", "./examples")]
+
+
+# ---------------------------------------------------------------------------------- the model trained here
+
+
+@pytest.fixture
+def model_dir(tmp_path, monkeypatch):
+    monkeypatch.setattr(app, "MODEL_DIR", str(tmp_path))
+    monkeypatch.setattr(app, "_MODELS", {})
+    monkeypatch.delenv("OWN_MODEL_URL", raising=False)
+    monkeypatch.delenv("OWN_MODEL_SHA256", raising=False)
+    return tmp_path
+
+
+def write_own_weights(folder):
+    torch.manual_seed(0)
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(folder / fast_at.WEIGHTS_FILE), {"best_epoch": 3})
+
+
+def test_without_its_weights_the_menu_has_only_the_robustbench_models(model_dir):
+    assert app.model_choices() == app.MODEL_CHOICES and not app.own_model_available()
+
+
+def test_with_its_weights_the_menu_offers_the_model_trained_here(model_dir):
+    write_own_weights(model_dir)
+    choices = app.model_choices()
+    assert list(choices)[:-1] == list(app.MODEL_CHOICES) and choices[fast_at.DISPLAY_NAME] == app.OWN_MODEL
+    assert app.MODEL_CHOICES.get(fast_at.DISPLAY_NAME) is None  # the fixed table is not changed by it
+
+
+def test_both_models_trained_here_are_offered_when_both_files_exist(model_dir):
+    torch.manual_seed(0)
+    for _, file_name in fast_at.OWN_MODELS.values():
+        fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / file_name))
+    names = list(app.model_choices())
+    assert names[len(app.MODEL_CHOICES):] == [name for name, _ in fast_at.OWN_MODELS.values()]
+    assert app.model_choices()["Own PGD-AT PreActResNet-18"] == "own:pgd_preact_resnet18.pt"
+
+
+def test_only_the_pgd_model_present_is_offered_alone(model_dir):
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / "pgd_preact_resnet18.pt"))
+    names = list(app.model_choices())
+    assert names[len(app.MODEL_CHOICES):] == ["Own PGD-AT PreActResNet-18"] and fast_at.DISPLAY_NAME not in names
+
+
+def test_an_address_for_the_weights_is_enough_to_offer_the_model(model_dir, monkeypatch):
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    assert fast_at.DISPLAY_NAME in app.model_choices()
+
+
+def test_the_own_model_is_read_from_its_file_and_cached(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    write_own_weights(model_dir)
+    model = app.load_cifar_model(app.OWN_MODEL)
+    assert model.width == 4 and not model.training and app.load_cifar_model(app.OWN_MODEL) is model
+
+
+def test_a_missing_file_is_fetched_from_the_address_once(model_dir, monkeypatch, tmp_path_factory):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    original = tmp_path_factory.mktemp("original")
+    write_own_weights(original)
+    digest = fast_at.sha256_of(str(original / fast_at.WEIGHTS_FILE))
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    monkeypatch.setenv("OWN_MODEL_SHA256", digest)
+    calls = []
+
+    def fake_download(url, path, sha256=None, **kwargs):
+        calls.append((url, sha256, kwargs.get("validate")))
+        shutil.copy(original / fast_at.WEIGHTS_FILE, path)
+
+    monkeypatch.setattr(fast_at, "download_weights", fake_download)
+    first = app.load_cifar_model(app.OWN_MODEL)
+    app._MODELS.clear()
+    app.load_cifar_model(app.OWN_MODEL)  # the file is there now (and has the right hash): no second download
+    assert calls == [("https://example.org/w.pt", digest, fast_at.load_checkpoint)] and first.width == 4
+
+
+def test_a_download_is_checked_as_a_checkpoint_before_it_is_kept(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    buffer = io.BytesIO()
+    torch.save({"hello": 1}, buffer)
+    monkeypatch.setattr(fast_at, "open_https", lambda url, timeout=None: io.BytesIO(buffer.getvalue()))
+    with pytest.raises(ValueError, match="not a checkpoint"):
+        app.load_cifar_model(app.OWN_MODEL)
+    assert os.listdir(model_dir) == []  # nothing is left that would be read as the weights next time
+    assert not app._MODELS
+
+
+def test_a_file_that_does_not_have_the_configured_hash_is_refused_even_if_it_was_there_before(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    write_own_weights(model_dir)
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    with pytest.raises(ValueError, match="SHA-256"):
+        app.load_cifar_model(app.OWN_MODEL)
+    assert not app._MODELS
+    monkeypatch.setenv("OWN_MODEL_SHA256", fast_at.sha256_of(str(model_dir / fast_at.WEIGHTS_FILE)).upper())
+    assert app.load_cifar_model(app.OWN_MODEL).width == 4
+
+
+def test_the_hash_and_the_address_belong_to_the_main_file_only(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    monkeypatch.setattr(fast_at, "download_weights", lambda *a, **k: pytest.fail("only the main file is downloaded"))
+    pgd = "pgd_preact_resnet18.pt"
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / pgd))
+    assert app.load_cifar_model(app.OWN_PREFIX + pgd).width == 4  # the hash of the other file does not apply to it
+    (model_dir / pgd).unlink()
+    app._MODELS.clear()
+    with pytest.raises(FileNotFoundError, match="can only fetch"):
+        app.load_cifar_model(app.OWN_PREFIX + pgd)
+
+
+def test_a_missing_main_file_without_an_address_says_what_to_set(model_dir):
+    with pytest.raises(FileNotFoundError, match="OWN_MODEL_URL is not set"):
+        app.load_own_model(fast_at.WEIGHTS_FILE)
+
+
+def test_a_weights_file_that_was_replaced_is_loaded_again(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    path = model_dir / fast_at.WEIGHTS_FILE
+    write_own_weights(model_dir)
+    first = app.load_cifar_model(app.OWN_MODEL)
+    assert app.load_cifar_model(app.OWN_MODEL) is first  # nothing changed: the same object
+    # train_fast_at.py writes a new file in place of the old one: another seed, so the same size but other numbers
+    torch.manual_seed(7)
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(path))
+    stamp = path.stat().st_mtime_ns + 5_000_000_000
+    os.utime(path, ns=(stamp, stamp))  # a file system with a coarse clock could give both files the same time
+    second = app.load_cifar_model(app.OWN_MODEL)
+    assert second is not first and not torch.equal(first.conv1.weight, second.conv1.weight)
+    assert app.load_cifar_model(app.OWN_MODEL) is second
+    # a wider network has another size
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=8), str(path))
+    assert app.load_cifar_model(app.OWN_MODEL).width == 8
+
+
+def test_a_robustbench_model_is_cached_by_name(model_dir, monkeypatch):
+    monkeypatch.setattr(app, "load_cifar_model", REAL_LOAD_CIFAR_MODEL)
+    loads = []
+    fake_module = types.ModuleType("robustbench.utils")
+
+    def load_model(model_name, model_dir, dataset, threat_model):
+        loads.append(model_name)
+        return TinyNet(3)
+
+    fake_module.load_model = load_model
+    monkeypatch.setitem(sys.modules, "robustbench", types.ModuleType("robustbench"))
+    monkeypatch.setitem(sys.modules, "robustbench.utils", fake_module)
+    first = app.load_cifar_model("Standard")
+    assert app.load_cifar_model("Standard") is first and loads == ["Standard"]
+
+
+def own_models_are_real(monkeypatch):
+    """Let the models trained here be read from their files, as in the app; the stand-ins of the autouse fixture stay
+    for the other names."""
+    stand_in = app.load_cifar_model
+    monkeypatch.setattr(app, "load_cifar_model",
+                        lambda name: REAL_LOAD_CIFAR_MODEL(name) if name.startswith(app.OWN_PREFIX) else stand_in(name))
+
+
+def test_an_attack_on_the_own_model_runs_like_on_any_other(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    own_models_are_real(monkeypatch)
+    seen = []
+    real = app.fgsm_attack
+
+    def spy(model, x, y, eps):
+        seen.append(model)
+        return real(model, x, y, eps)
+
+    monkeypatch.setattr(app, "fgsm_attack", spy)
+    out = app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)")
+    assert len(out) == 6 and "Robust model" in out[5]
+    assert len(seen) == 1 and isinstance(seen[0], fast_at.PreActResNet) and seen[0].width == 4  # the model from the file
+    seen.clear()
+    curve = app.run_curve(sample_image(), fast_at.DISPLAY_NAME)
+    assert set(curve["Model"]) == {"Standard", "Robust"}
+    own = [m for m in seen if isinstance(m, fast_at.PreActResNet)]
+    assert own and all(m.width == 4 for m in own) and len(own) < len(seen)  # the curve attacked both models
+
+
+def test_the_page_builds_with_and_without_the_own_model(model_dir):
+    def menu(demo):
+        return [d for d in blocks_of(demo, gr.Dropdown) if "Robust Model" in d.label][0]
+
+    assert fast_at.DISPLAY_NAME not in [c[0] for c in menu(app.build_demo()).choices]
+    write_own_weights(model_dir)
+    assert fast_at.DISPLAY_NAME in [c[0] for c in menu(app.build_demo()).choices]
