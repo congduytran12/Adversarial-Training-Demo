@@ -267,7 +267,53 @@ What it does, and the choices that matter:
 - **Not covered:** TRADES, learning-rate warm restarts, extra data, and resuming a stopped training run.
 - **Using the model.** Put the `.pt` file into `models/` next to `app.py` (or host it, for example as a release asset, and set `OWN_MODEL_URL`, optionally with `OWN_MODEL_SHA256`). The demo then offers it in the robust-model menu and `evaluate.py` includes it in the table. `evaluate.py` reads the file from `--model-dir` only (`OWN_MODEL_URL` is for the demo), so copy it there first. Its results are filed under the start of the SHA-256 of the weights (in the file names inside `--out`, after an `@`): after training again, `evaluate.py` measures the new weights instead of reusing the old results, which stay in the folder. The file is about 45 MB, so it is git-ignored; the Docker image does not contain it either (mount `models/` or use `OWN_MODEL_URL`).
 
-For scale: the paper reports roughly 46% accuracy under its strongest PGD (50 steps, 10 restarts) at eps = 8/255, with about 84% clean accuracy, for this setting. A run here will not match that exactly (other hardware, seed and library versions, and AutoAttack is a stronger test than PGD), and the RobustBench models above are far more robust: they are much larger and were trained with 300M extra synthetic images. Results of a run of this repo are not in this README yet: they need the GPU run, and the table the notebook prints will be added here once it exists.
+For scale: the paper reports roughly 46% accuracy under its strongest PGD (50 steps, 10 restarts) at eps = 8/255, with about 84% clean accuracy, for this setting. A run here will not match that exactly (other hardware, seed and library versions, and AutoAttack is a stronger test than PGD), and the RobustBench models above are far more robust: they are much larger and were trained with 300M extra synthetic images. The result of one run of this repo follows.
+
+### Result of the first training run
+
+One run of `notebooks/train_fast_at_colab.ipynb` on a Colab T4 GPU with its default settings: FGSM from a random start, 15 epochs, eps = 8/255, seed 0, 49,000 training images (1,000 are kept out to watch the PGD accuracy). An epoch took about 38 seconds, so the training took under 10 minutes. The held-out PGD-10 accuracy rose from 23.9% after the first epoch to 47.1% after the last, with two small dips (epochs 9 and 12) and no sign of catastrophic overfitting, so the last epoch was the best one and training was not stopped. The test set was used once, for the quick check at the end of training: 79.14% clean accuracy on all 10,000 test images and 46.20% under PGD-20 (1 restart) on the first 1,000.
+
+The table that counts is the output of the last command above (`evaluate.py`): accuracy (%) on the first 1,000 CIFAR-10 test images, Linf eps = 8/255, white-box, under FGSM and the four attacks that make up standard AutoAttack.
+
+| Model | Clean | FGSM | APGD-CE | APGD-T | FAB-T | Square | Worst case |
+|---|---|---|---|---|---|---|---|
+| Standard | 94.80 | 30.50 | 0.00 | 0.00 | 0.00 | 0.30 | 0.00 |
+| Own FGSM-RS PreActResNet-18 | 79.50 | 52.10 | 45.30 | 42.80 | 43.20 | 50.90 | 42.80 |
+
+How to read it:
+
+- **Robustness.** The standard model keeps none of the images correct under the APGD attacks, while the own model keeps 42.80% correct under all five attacks. The price is clean accuracy: 79.50% against 94.80% on these images.
+- **The strongest attack decides.** "Worst case" is the same as the APGD-T column, so every image that any attack fools is also fooled by APGD-T, and 42.80% is the accuracy under the four attacks of standard AutoAttack alone. As for any attack-based number, it is an upper bound on the true robustness.
+- **No sign of hidden gradients.** The gradient-free Square attack (50.90%) and the single-step FGSM (52.10%) leave more images correct than the iterated gradient attacks (42.80% to 45.30%). If it were the other way round, the model would probably be hiding its gradients instead of being robust.
+- **Not the paper's test.** The roughly 46% above is for PGD with 50 steps and 10 restarts; the 46.20% in this run is PGD-20 with one restart, a weaker attack, so the two are not comparable. The AutoAttack figure (42.80%) is the one to quote. Clean accuracy is about 5 points below the paper's roughly 84%; the reason was not looked into.
+- **How firm it is.** One run, one seed, 1,000 images: a 95% interval is about +/-3 points for the figures in the 40s and 50s (+/-2.5 near 80%), so small differences, for example between APGD-T and FAB-T, should not be read into. The gap between the two models is far outside that range.
+
+The weights of this run are not in the repository (the file is git-ignored). To see the model in the demo, train it again (about 10 minutes on a Colab T4) and use it as described under "Using the model" above.
+
+<details>
+<summary>Per-epoch log (15 epochs)</summary>
+
+"Held-out" means the 1,000 training images that were kept out of the training; "adversarial acc." is the accuracy on the FGSM-RS images the model is trained on during the epoch.
+
+| Epoch | Train loss | Adversarial acc. (%) | Held-out clean (%) | Held-out PGD-10 (%) | Seconds |
+|---|---|---|---|---|---|
+| 1 | 2.141 | 19.2 | 39.2 | 23.9 | 37.3 |
+| 2 | 1.927 | 27.2 | 43.1 | 28.1 | 36.5 |
+| 3 | 1.819 | 31.1 | 50.1 | 30.3 | 38.3 |
+| 4 | 1.726 | 34.4 | 55.9 | 30.6 | 39.3 |
+| 5 | 1.658 | 36.7 | 57.5 | 33.3 | 38.4 |
+| 6 | 1.622 | 38.2 | 57.8 | 34.6 | 38.8 |
+| 7 | 1.578 | 39.9 | 59.6 | 34.9 | 38.7 |
+| 8 | 1.529 | 41.9 | 65.5 | 37.6 | 38.6 |
+| 9 | 1.489 | 43.2 | 65.2 | 37.3 | 38.6 |
+| 10 | 1.446 | 45.0 | 67.3 | 37.9 | 38.6 |
+| 11 | 1.395 | 46.5 | 69.9 | 40.3 | 38.7 |
+| 12 | 1.345 | 48.3 | 69.8 | 39.6 | 38.7 |
+| 13 | 1.279 | 50.7 | 74.2 | 42.7 | 38.6 |
+| 14 | 1.201 | 53.4 | 77.6 | 44.6 | 38.7 |
+| 15 | 1.108 | 56.9 | 79.7 | 47.1 | 38.7 |
+
+</details>
 
 ## Tests
 
