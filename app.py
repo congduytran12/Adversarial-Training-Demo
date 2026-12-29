@@ -1,5 +1,7 @@
 """Gradio demo: standard vs. adversarially trained CIFAR-10 models under attack (RobustBench)."""
 import os
+import re
+import traceback
 
 try:
     import spaces  # Hugging Face ZeroGPU; must be imported before torch
@@ -126,6 +128,83 @@ def load_cifar_model(name):
         model = load_model(model_name=name, model_dir=MODEL_DIR, dataset="cifar10", threat_model="Linf")
     _MODELS[name] = (stamp, model.to(DEVICE).eval())
     return _MODELS[name][1]
+
+
+LOAD_REASON_LIMIT = 150  # characters of an error message that the page shows
+
+
+def load_failure_reason(error):
+    """The first sentence of an error message, as plain text for the page: no link and nothing that Markdown or HTML
+    would act on. gdown, which downloads the RobustBench weights from Google Drive, says for example "Too many users have
+    viewed or downloaded this file recently." The whole message and the traceback go to the log."""
+    text = " ".join(str(error).split())
+    text = re.sub(r"https?://\S+", "", text)  # a link in the message is of no use on this page
+    text = re.sub(r"^Failed to retrieve file url:\s*", "", text)  # gdown's lead-in, before the actual reason
+    text = re.sub(r"\s*with url:\s*\S+", "", text)  # urllib3 adds the address that was asked for...
+    text = re.sub(r"\s*\(Caused by .*$", "", text)  # ...and the chain of exceptions behind the failure
+    text = re.split(r"(?<=[.!?])\s", text.strip(), maxsplit=1)[0]
+    text = re.sub(r"""[^\w\s.,:;'"()/%+=?-]""", "", text).strip().rstrip(".")
+    if len(text) > LOAD_REASON_LIMIT:
+        text = text[:LOAD_REASON_LIMIT].rstrip() + "…"
+    return text or type(error).__name__
+
+
+def log_load_failure(name, error):
+    """Write the whole story of a failed load to the log (the page only gets one sentence) and return that sentence."""
+    print(f"Could not load {name}: {error!r}")
+    traceback.print_exception(error)
+    return load_failure_reason(error)
+
+
+def own_fallback(choices):
+    """(menu name, load_cifar_model name) of the model trained here that takes the place of a RobustBench model that cannot
+    be loaded: the main one (FGSM-RS) if it is on offer, else the first other one. None if no such model is on offer."""
+    own = {menu_name: name for menu_name, name in choices.items() if name.startswith(OWN_PREFIX)}
+    for menu_name, name in own.items():
+        if name == OWN_MODEL:
+            return menu_name, name
+    return next(iter(own.items()), None)
+
+
+def load_standard():
+    """The standard model. It has no stand-in, so when it cannot be loaded the run stops with a gr.Error that says why."""
+    try:
+        return load_cifar_model("Standard")
+    except Exception as error:
+        reason = log_load_failure("Standard", error)
+        raise gr.Error(f"The standard model could not be loaded ({reason}). Please try again later.") from error
+
+
+def load_robust(menu_name):
+    """Load the robust model that the menu entry `menu_name` stands for: (model, menu name of the model loaded, notice).
+
+    The weights of a RobustBench model are downloaded from Google Drive the first time it is used, and Google can refuse
+    that for a popular file for up to a day ("Too many users have viewed or downloaded this file recently"); the network
+    can fail as well. The model trained here, if it is on offer, is used instead, and `notice` (Markdown, shown above the
+    result) says which model was asked for, why it could not be loaded and which one is used. `notice` is "" when the model
+    asked for loaded. A gr.Error that gives the reason is raised when no model trained here is on offer, when that model
+    cannot be loaded either, and when the model asked for is itself one trained here."""
+    choices = model_choices()
+    name = choices[menu_name]
+    try:
+        return load_cifar_model(name), menu_name, ""
+    except Exception as error:
+        reason = log_load_failure(name, error)
+        fallback = None if name.startswith(OWN_PREFIX) else own_fallback(choices)
+        if fallback is None:
+            raise gr.Error(f"{menu_name} could not be loaded ({reason}). Please try again later.") from error
+        fallback_menu_name, fallback_name = fallback
+        try:
+            model = load_cifar_model(fallback_name)
+        except Exception as fallback_error:
+            fallback_reason = log_load_failure(fallback_name, fallback_error)
+            raise gr.Error(f"{menu_name} could not be loaded ({reason}), and neither could {fallback_menu_name} "
+                           f"({fallback_reason}). Please try again later.") from fallback_error
+        gr.Warning(f"{menu_name} could not be loaded ({reason}). Using {fallback_menu_name} instead.")
+        notice = (f"> ⚠️ **{menu_name} could not be loaded** ({reason}), so this result is for **{fallback_menu_name}**, "
+                  "the model trained for this project, instead. It is far smaller than the RobustBench models, so expect "
+                  f"it to resist less. Try {menu_name} again later.")
+        return model, fallback_menu_name, notice
 
 
 def preprocess(image):
@@ -263,13 +342,15 @@ def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_ta
     Returns (original 32x32 image, adversarial image, noise image, standard label, robust label, summary,
     standard model's own adversarial image, its noise image). The adversarial image and the noise are the ones the
     robust model was shown; the last two are None unless every model is attacked on its own (TARGET_EACH).
+    If the robust model chosen cannot be loaded, the model trained here is used and the summary starts with a notice
+    (see load_robust).
     """
     if image is None:
         raise gr.Error("Please upload an image first.")
 
     clean = preprocess(image)
-    standard = load_cifar_model("Standard")
-    robust = load_cifar_model(model_choices()[robust_model_choice])
+    standard = load_standard()
+    robust, _, fallback_notice = load_robust(robust_model_choice)
 
     epsilon = to_epsilon(epsilon_255)
     notice = attack_notice(attack_choice)
@@ -285,6 +366,8 @@ def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_ta
     adv_std, adv_rob = get_prediction(standard, adv_for_standard), get_prediction(robust, adv_for_robust)
     summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob,
                         attack_target, attacked=epsilon > 0)
+    if fallback_notice:  # the robust model is not the one that was chosen: say so above the result
+        summary = f"{fallback_notice}\n\n{summary}"
     shown, noise = attacked_views(clean, adv_for_robust)
     own_shown, own_noise = attacked_views(clean, adv_for_standard) if attack_target == TARGET_EACH else (None, None)
     return (
@@ -316,14 +399,19 @@ def curve_rows(models, clean, epsilons_255=CURVE_EPSILONS_255):
     return pd.DataFrame(rows)
 
 
+CURVE_FALLBACK_NAME = "Own model (used instead)"  # short: the legend of the plot cuts a longer name
+
+
 @gpu
 def run_curve(image, robust_model_choice):
     """FGSM at several strengths against each model itself (white-box): how fast does its confidence fall?"""
     if image is None:
         raise gr.Error("Please upload an image first.")
     clean = preprocess(image)
-    models = {"Standard": load_cifar_model("Standard"),
-              "Robust": load_cifar_model(model_choices()[robust_model_choice])}
+    standard = load_standard()
+    robust, _, fallback_notice = load_robust(robust_model_choice)
+    # The plot has no room for the notice (the toast has it): the name of the curve says that it is not the chosen model
+    models = {"Standard": standard, CURVE_FALLBACK_NAME if fallback_notice else "Robust": robust}
     return curve_rows(models, clean)
 
 
@@ -422,7 +510,9 @@ def build_demo():
             - **Original** is your image shrunk to 32×32 pixels, which is all the models ever see; the attacked image
               is that same picture plus the noise.
             - Attack strength is counted in 1/255 steps (one pixel level): 8 is the usual CIFAR-10 budget.
-            - The first run of each model downloads its weights (large for the WRN-94-16 models).
+            - The first run of each model downloads its weights (large for the WRN-94-16 models). If a RobustBench
+              download fails (Google Drive sometimes refuses a popular file for up to a day), the demo uses the model
+              trained for this project instead, when it is on offer, and says so above the result.
             """
         )
 
