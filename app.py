@@ -42,8 +42,10 @@ ATTACK_CHOICES = {
 
 DEFAULT_ATTACK = "FGSM (Fast)"
 
+TARGET_EACH = "Each model on its own (white-box on both: the like-for-like comparison)"
 TARGET_STANDARD = "Standard model (then test on the robust model: transfer attack)"
 TARGET_ROBUST = "Selected robust model (white-box: strongest test)"
+DEFAULT_TARGET = TARGET_EACH  # a first run compares the two models like for like, each attacked with its own gradients
 
 # Attack strength is counted in 1/255 steps, the size of one pixel level; the attacks themselves work on a 0-1 scale.
 EPSILON_SCALE = 255
@@ -173,6 +175,8 @@ def top_label(probs):
 
 
 TARGET_NOTES = {
+    TARGET_EACH: "Each model was attacked **directly** (white-box) and then shown the image made for it, so the two "
+                 "results are like for like. Choose *white-box* to test the robust model alone.",
     TARGET_ROBUST: "The attack was computed on the **robust model** (white-box). The standard model only sees the "
                    "finished image, so its line shows how well the attack carries over to it.",
     TARGET_STANDARD: "The attack was computed on the **standard model**. The robust model only sees the finished "
@@ -230,11 +234,35 @@ def example_images(directory=EXAMPLES_DIR):
     return [os.path.join(directory, name) for name in sorted(os.listdir(directory)) if name.lower().endswith(".png")]
 
 
+def craft(victim, clean, epsilon, attack_choice):
+    """The attacked image for one victim model. There is no ground truth for an upload, so the attack aims at what the
+    victim itself says about the clean image. A slow attack that fails is replaced by FGSM, with a warning."""
+    if epsilon == 0:
+        return clean
+    with torch.no_grad():
+        labels = victim(clean).argmax(1)
+    attack_type = ATTACK_CHOICES[attack_choice]
+    if attack_type == "fgsm":
+        return fgsm_attack(victim, clean, labels, epsilon)
+    try:
+        return autoattack_attack(victim, clean, labels, epsilon, attack_type)
+    except Exception as e:  # keep the demo usable, but say so
+        gr.Warning(f"{attack_choice} failed ({e}); used FGSM instead.")
+        return fgsm_attack(victim, clean, labels, epsilon)
+
+
+def attacked_views(clean, adv):
+    """(the attacked image, its amplified noise), both enlarged for display."""
+    return enlarge(transforms.ToPILImage()(adv.squeeze().cpu())), enlarge(amplify_noise(clean, adv))
+
+
 @gpu
-def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_target=TARGET_ROBUST):
+def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_target=DEFAULT_TARGET):
     """Attack one image (strength in 1/255 steps).
 
-    Returns (original 32x32 image, adversarial image, noise image, standard label, robust label, summary).
+    Returns (original 32x32 image, adversarial image, noise image, standard label, robust label, summary,
+    standard model's own adversarial image, its noise image). The adversarial image and the noise are the ones the
+    robust model was shown; the last two are None unless every model is attacked on its own (TARGET_EACH).
     """
     if image is None:
         raise gr.Error("Please upload an image first.")
@@ -242,38 +270,32 @@ def run_attack(image, epsilon_255, robust_model_choice, attack_choice, attack_ta
     clean = preprocess(image)
     standard = load_cifar_model("Standard")
     robust = load_cifar_model(model_choices()[robust_model_choice])
-    victim = robust if attack_target == TARGET_ROBUST else standard
-
-    # No ground truth for uploads: attack the victim's own prediction.
-    with torch.no_grad():
-        labels = victim(clean).argmax(1)
 
     epsilon = to_epsilon(epsilon_255)
-    attack_type = ATTACK_CHOICES[attack_choice]
     notice = attack_notice(attack_choice)
     if notice and epsilon > 0:
         gr.Info(notice)
-    if epsilon == 0:
-        adv = clean
-    elif attack_type == "fgsm":
-        adv = fgsm_attack(victim, clean, labels, epsilon)
+    if attack_target == TARGET_EACH:
+        adv_for_standard = craft(standard, clean, epsilon, attack_choice)
+        adv_for_robust = craft(robust, clean, epsilon, attack_choice)
     else:
-        try:
-            adv = autoattack_attack(victim, clean, labels, epsilon, attack_type)
-        except Exception as e:  # keep the demo usable, but say so
-            gr.Warning(f"{attack_choice} failed ({e}); used FGSM instead.")
-            adv = fgsm_attack(victim, clean, labels, epsilon)
+        victim = robust if attack_target == TARGET_ROBUST else standard
+        adv_for_standard = adv_for_robust = craft(victim, clean, epsilon, attack_choice)
 
-    adv_std, adv_rob = get_prediction(standard, adv), get_prediction(robust, adv)
+    adv_std, adv_rob = get_prediction(standard, adv_for_standard), get_prediction(robust, adv_for_robust)
     summary = summarize(get_prediction(standard, clean), get_prediction(robust, clean), adv_std, adv_rob,
                         attack_target, attacked=epsilon > 0)
+    shown, noise = attacked_views(clean, adv_for_robust)
+    own_shown, own_noise = attacked_views(clean, adv_for_standard) if attack_target == TARGET_EACH else (None, None)
     return (
         enlarge(transforms.ToPILImage()(clean.squeeze().cpu())),  # what the models were given: the 32x32 image
-        enlarge(transforms.ToPILImage()(adv.squeeze().cpu())),
-        enlarge(amplify_noise(clean, adv)),
+        shown,
+        noise,
         adv_std,
         adv_rob,
         summary,
+        own_shown,
+        own_noise,
     )
 
 
@@ -305,7 +327,32 @@ def run_curve(image, robust_model_choice):
     return curve_rows(models, clean)
 
 
+ROW_BUTTONS = ["download", "fullscreen"]  # the three pictures of the first row are narrow: no "share" icon over their label
+
+
+def picture_props(attack_target):
+    """Labels and visibility of the four pictures that depend on the "Model to attack" menu. When every model is attacked
+    on its own there are two attacked images and two noise patterns, and each label says whose it is."""
+    each = attack_target == TARGET_EACH
+    return {
+        "adv": {"label": "Attacked: robust" if each else "Attacked (Adversarial)", "buttons": ROW_BUTTONS},
+        "noise": {"label": "Noise: robust model (50x)" if each else "The Noise Pattern (Amplified 50x)"},
+        "own_adv": {"label": "Attacked: standard", "visible": each, "buttons": ROW_BUTTONS},
+        "own_noise": {"label": "Noise: standard model (50x)", "visible": each},
+    }
+
+
+PICTURE_KEYS = ("adv", "noise", "own_adv", "own_noise")
+
+
+def picture_updates(attack_target):
+    """Handler of the menu: the four pictures as updates (relabelled, the standard model's two shown or hidden)."""
+    props = picture_props(attack_target)
+    return tuple(gr.Image(**props[key]) for key in PICTURE_KEYS)
+
+
 def build_demo():
+    props = picture_props(DEFAULT_TARGET)
     with gr.Blocks() as demo:
         gr.Markdown("# Adversarial Attack Demo (RobustBench)")
         gr.Markdown("**Compare** a standard CIFAR-10 model against adversarially trained robust models under attack.")
@@ -327,7 +374,7 @@ def build_demo():
                 attack_dropdown = gr.Dropdown(choices=list(ATTACK_CHOICES), value=DEFAULT_ATTACK,
                                               label="Select Attack Method")
                 attack_note = notice_box(DEFAULT_ATTACK)
-                target_radio = gr.Radio(choices=[TARGET_ROBUST, TARGET_STANDARD], value=TARGET_ROBUST,
+                target_radio = gr.Radio(choices=[TARGET_EACH, TARGET_ROBUST, TARGET_STANDARD], value=DEFAULT_TARGET,
                                         label="Model to attack")
                 epsilon_slider = gr.Slider(0, MAX_EPSILON_255, value=DEFAULT_EPSILON_255, step=1,
                                            label="Attack Strength (Epsilon, in 1/255 steps)",
@@ -337,12 +384,15 @@ def build_demo():
             with gr.Column(scale=1):
                 gr.Markdown("### Visualization")
                 with gr.Row():
-                    original_out = gr.Image(label="Original (32×32)")
-                    adv_image_out = gr.Image(label="Attacked (Adversarial)")
-                noise_image_out = gr.Image(label="The Noise Pattern (Amplified 50x)")
+                    original_out = gr.Image(label="Original (32×32)", buttons=ROW_BUTTONS)
+                    own_adv_image_out = gr.Image(**props["own_adv"])  # only when every model is attacked on its own
+                    adv_image_out = gr.Image(**props["adv"])
+                with gr.Row():
+                    own_noise_image_out = gr.Image(**props["own_noise"])
+                    noise_image_out = gr.Image(**props["noise"])
 
         summary_out = gr.Markdown("Run an attack to see whether each model's prediction changes.")
-        gr.Markdown("### Model Predictions on the Attacked Image")
+        gr.Markdown("### Model Predictions after the Attack")
         with gr.Row():
             with gr.Column():
                 gr.Markdown("### Standard Model")
@@ -362,9 +412,11 @@ def build_demo():
         gr.Markdown(
             """
             ### Notes
-            - **White-box (default):** the attack is computed on the robust model you selected, which is the real test
-              of its robustness. **Transfer:** the image is attacked on the standard model and then shown to the robust
-              model, a weak test that makes the robust model look stronger than it is.
+            - **Each model on its own (default):** every model is attacked directly with its own gradients and then
+              shown the image made for it, so the two results are like for like. **White-box:** the attack is computed
+              on the robust model you selected, which is the real test of its robustness. **Transfer:** the image is
+              attacked on the standard model and then shown to the robust model, a weak test that makes the robust
+              model look stronger than it is.
             - **FGSM** is a single step; **APGD-CE/DLR**, **FAB**, **Square** and the targeted **APGD-T/FAB-T** attacks
               (from AutoAttack) are iterative and slower, especially on CPU.
             - **Original** is your image shrunk to 32×32 pixels, which is all the models ever see; the attacked image
@@ -384,8 +436,11 @@ def build_demo():
         run_btn.click(
             fn=run_attack,
             inputs=[input_img, epsilon_slider, model_dropdown, attack_dropdown, target_radio],
-            outputs=[original_out, adv_image_out, noise_image_out, std_label, rob_label, summary_out],
+            outputs=[original_out, adv_image_out, noise_image_out, std_label, rob_label, summary_out,
+                     own_adv_image_out, own_noise_image_out],
         )
+        target_radio.change(fn=picture_updates, inputs=target_radio,
+                            outputs=[adv_image_out, noise_image_out, own_adv_image_out, own_noise_image_out])
         attack_dropdown.change(fn=notice_box, inputs=attack_dropdown, outputs=attack_note)
         curve_btn.click(fn=run_curve, inputs=[input_img, model_dropdown], outputs=curve_plot)
     return demo

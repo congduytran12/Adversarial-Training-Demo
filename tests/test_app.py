@@ -78,32 +78,38 @@ def test_fgsm_increases_loss():
     assert ce(model(adv), y) > ce(model(x), y)
 
 
-@pytest.mark.parametrize("target", [app.TARGET_STANDARD, app.TARGET_ROBUST])
-def test_run_attack_returns_six_outputs(target):
-    original, adv, noise, std, rob, summary = app.run_attack(
+@pytest.mark.parametrize("target", [app.TARGET_EACH, app.TARGET_STANDARD, app.TARGET_ROBUST])
+def test_run_attack_returns_eight_outputs(target):
+    original, adv, noise, std, rob, summary, own_adv, own_noise = app.run_attack(
         sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", target)
     assert original.size == adv.size == noise.size == (app.DISPLAY_SIZE, app.DISPLAY_SIZE)
     for probs in (std, rob):
         assert set(probs) == set(app.LABELS) and sum(probs.values()) == pytest.approx(1, abs=1e-4)
     assert "Standard model" in summary and "Robust model" in summary
+    if target == app.TARGET_EACH:  # the standard model gets its own attacked image and noise
+        assert own_adv.size == own_noise.size == (app.DISPLAY_SIZE, app.DISPLAY_SIZE)
+    else:
+        assert own_adv is None and own_noise is None
 
 
 def test_zero_epsilon_gives_flat_grey_noise():
-    _, _, noise, _, _, _ = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    _, _, noise, *_, own_noise = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
     # The noise is shown signed and centred on mid-grey, so no perturbation is a flat grey image.
     assert noise.getextrema() == ((127, 127), (127, 127), (127, 127))
+    assert own_noise.getextrema() == ((127, 127), (127, 127), (127, 127))
 
 def test_a_run_with_strength_zero_says_that_no_attack_was_run():
-    *_, summary = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    *_, summary, _, _ = app.run_attack(sample_image(), 0, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
     assert app.NO_ATTACK_NOTE in summary and "computed on" not in summary
     assert summary.count("still correct") == 2  # the attacked image is the original
-    *_, summary = app.run_attack(sample_image(), 1, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    *_, summary, _, _ = app.run_attack(sample_image(), 1, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_ROBUST)
     assert "computed on the **robust model**" in summary and app.NO_ATTACK_NOTE not in summary
 
 
 def test_nonzero_epsilon_gives_a_visible_noise_pattern():
-    _, _, noise, _, _, _ = app.run_attack(sample_image(), 26, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    _, _, noise, *_, own_noise = app.run_attack(sample_image(), 26, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
     assert any(lo != hi for lo, hi in noise.getextrema())
+    assert any(lo != hi for lo, hi in own_noise.getextrema())
 
 
 def test_attacked_model_is_the_one_chosen(monkeypatch):
@@ -119,6 +125,9 @@ def test_attacked_model_is_the_one_chosen(monkeypatch):
     app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_STANDARD)
     app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_ROBUST)
     assert seen == [std, rob]
+    seen.clear()
+    app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_EACH)
+    assert seen == [std, rob]  # both, each once, the standard model first
 
 
 def test_autoattack_failure_falls_back_to_fgsm(monkeypatch):
@@ -136,10 +145,17 @@ def test_autoattack_failure_falls_back_to_fgsm(monkeypatch):
     monkeypatch.setattr(app, "fgsm_attack", spy)
     monkeypatch.setattr(gr, "Warning", warnings.append)
     robust = app.load_cifar_model(app.MODEL_CHOICES["Bartoldson2024 WRN-82-8"])
-    out = app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "APGD-CE (Strong)")
-    assert len(out) == 6
+    out = app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "APGD-CE (Strong)", app.TARGET_ROBUST)
+    assert len(out) == 8
     assert fgsm_calls == [(robust, pytest.approx(8 / 255))]  # FGSM ran, on the same model and with the same strength
     assert len(warnings) == 1 and "APGD-CE (Strong) failed (boom)" in warnings[0] and "FGSM" in warnings[0]
+    # attacking each model on its own, each failure is replaced by FGSM on that model and each says so
+    fgsm_calls.clear()
+    warnings.clear()
+    standard = app.load_cifar_model("Standard")
+    app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "APGD-CE (Strong)")
+    assert fgsm_calls == [(standard, pytest.approx(8 / 255)), (robust, pytest.approx(8 / 255))]
+    assert len(warnings) == 2 and all("APGD-CE (Strong) failed (boom)" in w for w in warnings)
 
 
 def test_missing_image_raises_a_gradio_error():
@@ -212,7 +228,7 @@ def test_the_slider_value_is_turned_into_a_fraction_of_255(monkeypatch):
         return real(model, x, y, eps)
 
     monkeypatch.setattr(app, "fgsm_attack", spy)
-    app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_ROBUST)
     assert seen == [pytest.approx(8 / 255)]
     assert app.to_epsilon(0) == 0 and app.to_epsilon(255) == 1
 
@@ -242,9 +258,19 @@ def test_the_curve_uses_the_same_steps_as_the_slider():
     assert app.DEFAULT_EPSILON_255 in app.CURVE_EPSILONS_255
 
 
-# --- white-box is the default --------------------------------------------------------------------------------------
+# --- each model on its own is the default ----------------------------------------------------------------------------
 
-def test_the_attack_goes_to_the_robust_model_unless_told_otherwise(monkeypatch):
+def disagreeing_nets(tensor):
+    """Two stand-in models that give a different answer for this image."""
+    nets = [TinyNet(seed).eval() for seed in range(30)]
+    for first in nets:
+        for second in nets:
+            if first(tensor).argmax() != second(tensor).argmax():
+                return first, second
+    raise AssertionError("no two of the stand-ins disagree")
+
+
+def test_each_model_is_attacked_on_its_own_unless_told_otherwise(monkeypatch):
     seen = []
     real = app.fgsm_attack
 
@@ -253,25 +279,61 @@ def test_the_attack_goes_to_the_robust_model_unless_told_otherwise(monkeypatch):
         return real(model, x, y, eps)
 
     monkeypatch.setattr(app, "fgsm_attack", spy)
+    standard = app.load_cifar_model("Standard")
     robust = app.load_cifar_model(app.MODEL_CHOICES["Bartoldson2024 WRN-82-8"])
     app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
-    assert seen == [robust]
-    assert inspect.signature(app.run_attack).parameters["attack_target"].default == app.TARGET_ROBUST
+    assert seen == [standard, robust]
+    assert inspect.signature(app.run_attack).parameters["attack_target"].default == app.TARGET_EACH == app.DEFAULT_TARGET
 
 
-def test_the_menu_starts_on_white_box():
+def test_each_model_is_attacked_towards_its_own_answer(monkeypatch):
+    image = sample_image()
+    first, second = disagreeing_nets(app.preprocess(image))
+    monkeypatch.setattr(app, "load_cifar_model", lambda name: first if name == "Standard" else second)
+    aimed = []
+    real = app.fgsm_attack
+
+    def spy(model, x, y, eps):
+        aimed.append((model, y.item()))
+        return real(model, x, y, eps)
+
+    monkeypatch.setattr(app, "fgsm_attack", spy)
+    app.run_attack(image, 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    clean = app.preprocess(image)
+    assert aimed == [(first, first(clean).argmax().item()), (second, second(clean).argmax().item())]
+
+
+def test_the_two_models_are_shown_the_image_made_for_each_of_them():
+    standard, robust = app.load_cifar_model("Standard"), app.load_cifar_model(app.MODEL_CHOICES["Bartoldson2024 WRN-82-8"])
+    image = sample_image()
+    clean = app.preprocess(image)
+    _, shown, noise, std, rob, _, own_shown, own_noise = app.run_attack(image, 26, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    labels = [standard(clean).argmax(1), robust(clean).argmax(1)]
+    made_for_standard = app.fgsm_attack(standard, clean, labels[0], app.to_epsilon(26))
+    made_for_robust = app.fgsm_attack(robust, clean, labels[1], app.to_epsilon(26))
+    assert std == app.get_prediction(standard, made_for_standard) and rob == app.get_prediction(robust, made_for_robust)
+    assert np.array_equal(np.asarray(own_shown), np.asarray(app.attacked_views(clean, made_for_standard)[0]))
+    assert np.array_equal(np.asarray(shown), np.asarray(app.attacked_views(clean, made_for_robust)[0]))
+    assert not np.array_equal(np.asarray(own_noise), np.asarray(noise))  # two different models, two different noises
+
+
+def test_the_menu_starts_on_each_model_on_its_own():
     radio = component(app.build_demo(), gr.Radio, "Model to attack")
-    assert radio.value == app.TARGET_ROBUST
-    assert [value for _, value in radio.choices] == [app.TARGET_ROBUST, app.TARGET_STANDARD]
+    assert radio.value == app.TARGET_EACH
+    assert [value for _, value in radio.choices] == [app.TARGET_EACH, app.TARGET_ROBUST, app.TARGET_STANDARD]
 
 
 def test_the_result_names_the_model_that_was_attacked():
     probs = {"Cat": 0.9, "Dog": 0.1}
+    each = app.summarize(probs, probs, probs, probs, app.TARGET_EACH)
     robust = app.summarize(probs, probs, probs, probs, app.TARGET_ROBUST)
     standard = app.summarize(probs, probs, probs, probs, app.TARGET_STANDARD)
+    assert "attacked **directly**" in each and "computed on" not in each
     assert "computed on the **robust model**" in robust and "computed on the **standard model**" in standard
     assert "computed on" not in app.summarize(probs, probs, probs, probs)
-    *_, summary = app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    *_, summary, _, _ = app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)")
+    assert "attacked **directly**" in summary
+    *_, summary, _, _ = app.run_attack(sample_image(), 8, "Bartoldson2024 WRN-82-8", "FGSM (Fast)", app.TARGET_ROBUST)
     assert "computed on the **robust model**" in summary
 
 
@@ -299,11 +361,30 @@ def test_the_page_shows_the_original_next_to_the_attacked_image():
     demo = app.build_demo()
     (run,) = [f for f in demo.fns.values() if f.fn is app.run_attack]
     outputs = run.outputs
-    assert len(outputs) == 6
+    assert len(outputs) == 8
     original, attacked = outputs[0], outputs[1]
     assert original.label.startswith("Original") and attacked.label.startswith("Attacked")
     # both sit in the same row
     assert original.parent is attacked.parent and isinstance(original.parent, gr.Row)
+
+
+def test_the_standard_models_own_pictures_show_only_when_each_model_is_attacked_on_its_own():
+    demo = app.build_demo()
+    (run,) = [f for f in demo.fns.values() if f.fn is app.run_attack]
+    own_adv, own_noise = run.outputs[6], run.outputs[7]
+    assert own_adv.visible and own_noise.visible  # the page opens on "each model on its own"
+    assert (run.outputs[1].label, run.outputs[2].label) == ("Attacked: robust", "Noise: robust model (50x)")
+    change = handler(demo, component(demo, gr.Radio, "Model to attack"), "change")
+    assert change.outputs == [run.outputs[1], run.outputs[2], own_adv, own_noise]
+    adv, noise, own_adv_update, own_noise_update = change.fn(app.TARGET_ROBUST)
+    assert (adv.label, noise.label) == ("Attacked (Adversarial)", "The Noise Pattern (Amplified 50x)")
+    assert own_adv_update.visible is False and own_noise_update.visible is False
+    adv, noise, own_adv_update, own_noise_update = change.fn(app.TARGET_STANDARD)
+    assert own_adv_update.visible is False and own_noise_update.visible is False
+    adv, noise, own_adv_update, own_noise_update = change.fn(app.TARGET_EACH)
+    assert (adv.label, noise.label) == ("Attacked: robust", "Noise: robust model (50x)")
+    assert own_adv_update.visible is True and own_adv_update.label == "Attacked: standard"
+    assert own_noise_update.visible is True and own_noise_update.label == "Noise: standard model (50x)"
 
 
 # --- a warning before the slow attacks ----------------------------------------------------------------------------
@@ -613,9 +694,12 @@ def test_an_attack_on_the_own_model_runs_like_on_any_other(model_dir, monkeypatc
         return real(model, x, y, eps)
 
     monkeypatch.setattr(app, "fgsm_attack", spy)
-    out = app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)")
-    assert len(out) == 6 and "Robust model" in out[5]
+    out = app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)", app.TARGET_ROBUST)
+    assert len(out) == 8 and "Robust model" in out[5]
     assert len(seen) == 1 and isinstance(seen[0], fast_at.PreActResNet) and seen[0].width == 4  # the model from the file
+    seen.clear()
+    app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)")  # each model on its own, the default
+    assert [isinstance(m, fast_at.PreActResNet) for m in seen] == [False, True]
     seen.clear()
     curve = app.run_curve(sample_image(), fast_at.DISPLAY_NAME)
     assert set(curve["Model"]) == {"Standard", "Robust"}

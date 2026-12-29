@@ -108,10 +108,10 @@ The Gradio interface will launch in your browser (typically at `http://localhost
 1. **Upload an Image**: Upload an image from CIFAR-10 categories (Airplane, Automobile, Bird, Cat, Deer, Dog, Frog, Horse, Ship, Truck), or click one of the sample images under the upload box (it only fills the box; nothing runs until you press *Run Attack*)
 2. **Select Robust Model**: Choose from multiple state-of-the-art robust models
 3. **Select Attack Method**: Choose between FGSM (fast) or AutoAttack variants (stronger but slower). On a CPU a warning appears under the menu as soon as you pick a slow one
-4. **Choose the model to attack**: by default the attack is computed on the selected robust model itself (*white-box*), which is the meaningful robustness test. Choose the *standard* model to attack that one instead and then show the image to the robust model (a transfer attack, a weak test for the robust model)
+4. **Choose the model to attack**: by default *each model on its own* is attacked directly (white-box on both), so the standard and the robust model are compared like for like, and the page shows one attacked image and one noise pattern for each of them. Choose *selected robust model* to attack only that model (*white-box*, the strongest test of it), or the *standard* model to attack that one and then show the image to the robust model (a transfer attack, a weak test for the robust model)
 5. **Adjust Attack Strength**: Use the epsilon slider, counted in 1/255 steps (0 to 26, default 8: the usual CIFAR-10 budget 8/255 ≈ 0.031), to control perturbation intensity
 6. **Run Attack**: Click the button to generate the adversarial example
-7. **Compare Results**: View the original (the 32×32 image the models actually see) next to the attacked image and the noise, and the predictions from both standard and robust models
+7. **Compare Results**: View the original (the 32×32 image the models actually see) next to the attacked image(s) and the noise, and the predictions from both standard and robust models
 
 ## How It Works
 
