@@ -714,3 +714,199 @@ def test_the_page_builds_with_and_without_the_own_model(model_dir):
     assert fast_at.DISPLAY_NAME not in [c[0] for c in menu(app.build_demo()).choices]
     write_own_weights(model_dir)
     assert fast_at.DISPLAY_NAME in [c[0] for c in menu(app.build_demo()).choices]
+
+
+# ------------------------------------------------------------------ a RobustBench model that cannot be loaded
+
+CHOSEN = "Bartoldson2024 WRN-94-16"
+REASON = "Too many users have viewed or downloaded this file recently"
+# What gdown said in the log of the Space when Google Drive refused the weights of Bartoldson2024 WRN-94-16
+DRIVE_REFUSAL = (
+    "Failed to retrieve file url:\n\n    Too many users have viewed or downloaded this file recently. Please\n"
+    "    try accessing the file again later. If the file you are trying to\n    access is particularly large or is "
+    "shared with many people, it may\n    take up to 24 hours to be able to view or download the file.\n\n"
+    "You may still be able to access the file from the browser:\n\n"
+    "    https://drive.google.com/uc?id=1g6o9H1b6vjoBi1USdCBt64C8B8LPiioX\n\nbut Gdown can't. Please check "
+    "connections and permissions.")
+
+
+class DriveRefused(Exception):
+    """Stands in for gdown's FileURLRetrievalError."""
+
+
+def downloads_fail(monkeypatch, names=tuple(app.MODEL_CHOICES.values()), message=DRIVE_REFUSAL):
+    """The weights called `names` cannot be downloaded. The models trained here are read from their files, as in the app;
+    every other name loads as a stand-in."""
+    own_models_are_real(monkeypatch)
+    reachable = app.load_cifar_model
+
+    def load(name):
+        if name in names:
+            raise DriveRefused(message)
+        return reachable(name)
+
+    monkeypatch.setattr(app, "load_cifar_model", load)
+
+
+def spy_on_fgsm(monkeypatch):
+    """The list of the models that FGSM is run on, in order."""
+    seen = []
+    real = app.fgsm_attack
+
+    def spy(model, x, y, eps):
+        seen.append(model)
+        return real(model, x, y, eps)
+
+    monkeypatch.setattr(app, "fgsm_attack", spy)
+    return seen
+
+
+def test_a_failed_download_is_replaced_by_the_model_trained_here_and_the_page_says_so(model_dir, monkeypatch, capsys):
+    write_own_weights(model_dir)
+    downloads_fail(monkeypatch)
+    toasts = []
+    monkeypatch.setattr(gr, "Warning", toasts.append)
+    seen = spy_on_fgsm(monkeypatch)
+    out = app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)")
+    assert len(out) == 8
+    summary = out[5]
+    assert summary.startswith(f"> ⚠️ **{CHOSEN} could not be loaded**")
+    assert REASON in summary and fast_at.DISPLAY_NAME in summary
+    assert "drive.google.com" not in summary and "Failed to retrieve" not in summary  # one sentence, no link
+    assert summary.index("could not be loaded") < summary.index("### Result")  # the notice comes first; the result is there
+    assert len(toasts) == 1 and CHOSEN in toasts[0] and fast_at.DISPLAY_NAME in toasts[0] and REASON in toasts[0]
+    assert [isinstance(m, fast_at.PreActResNet) for m in seen] == [False, True]  # the model attacked is the one trained here
+    logged = capsys.readouterr()
+    assert "Could not load Bartoldson2024Adversarial_WRN-94-16" in logged.out and "DriveRefused" in logged.err
+
+
+def test_every_attack_mode_uses_the_model_trained_here_when_the_download_fails(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    downloads_fail(monkeypatch)
+    monkeypatch.setattr(gr, "Warning", lambda message: None)
+    for target in (app.TARGET_EACH, app.TARGET_ROBUST, app.TARGET_STANDARD):
+        out = app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)", target)
+        assert len(out) == 8 and fast_at.DISPLAY_NAME in out[5] and "### Result" in out[5], target
+
+
+def test_a_model_that_loads_gets_no_notice_and_no_toast(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    own_models_are_real(monkeypatch)
+    toasts = []
+    monkeypatch.setattr(gr, "Warning", toasts.append)
+    for choice in (CHOSEN, fast_at.DISPLAY_NAME):
+        *_, summary, _, _ = app.run_attack(sample_image(), 8, choice, "FGSM (Fast)")
+        assert summary.startswith("### Result") and "could not be loaded" not in summary, choice
+    assert toasts == []
+
+
+def test_without_a_model_trained_here_a_failed_download_stops_with_the_reason(model_dir, monkeypatch):
+    downloads_fail(monkeypatch)
+    assert fast_at.DISPLAY_NAME not in app.model_choices()
+    with pytest.raises(gr.Error) as caught:
+        app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)")
+    assert f"{CHOSEN} could not be loaded ({REASON})" in caught.value.message
+    with pytest.raises(gr.Error, match="could not be loaded"):
+        app.run_curve(sample_image(), CHOSEN)
+
+
+def test_when_the_model_trained_here_cannot_be_loaded_either_the_error_gives_both_reasons(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)  # the weights file does not have this hash: it is refused
+    downloads_fail(monkeypatch)
+    with pytest.raises(gr.Error) as caught:
+        app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)")
+    message = caught.value.message
+    assert REASON in message and f"neither could {fast_at.DISPLAY_NAME}" in message and "SHA-256" in message
+
+
+def test_a_model_trained_here_that_cannot_be_loaded_is_not_replaced_by_itself(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    monkeypatch.setenv("OWN_MODEL_SHA256", "ab" * 32)
+    own_models_are_real(monkeypatch)
+    with pytest.raises(gr.Error) as caught:
+        app.run_attack(sample_image(), 8, fast_at.DISPLAY_NAME, "FGSM (Fast)")
+    assert f"{fast_at.DISPLAY_NAME} could not be loaded" in caught.value.message
+    assert "neither" not in caught.value.message and "SHA-256" in caught.value.message
+
+
+def test_a_standard_model_that_cannot_be_loaded_stops_with_the_reason(model_dir, monkeypatch):
+    downloads_fail(monkeypatch, names=("Standard",))
+    for run in (lambda: app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)"),
+                lambda: app.run_curve(sample_image(), CHOSEN)):
+        with pytest.raises(gr.Error) as caught:
+            run()
+        assert f"The standard model could not be loaded ({REASON})" in caught.value.message
+
+
+def test_the_curve_says_that_it_is_not_the_model_that_was_chosen(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    downloads_fail(monkeypatch)
+    toasts = []
+    monkeypatch.setattr(gr, "Warning", toasts.append)
+    table = app.run_curve(sample_image(), CHOSEN)
+    # the legend of the plot cuts a name of more than about 25 characters, so this one stays short
+    assert set(table["Model"]) == {"Standard", "Own model (used instead)"}
+    assert len(toasts) == 1 and REASON in toasts[0]
+
+
+def test_the_curve_of_a_model_that_loads_keeps_its_plain_name(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    toasts = []
+    monkeypatch.setattr(gr, "Warning", toasts.append)
+    table = app.run_curve(sample_image(), CHOSEN)
+    assert set(table["Model"]) == {"Standard", "Robust"} and toasts == []
+
+
+def test_a_refusal_is_not_remembered_and_the_model_is_tried_again_next_time(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    own_models_are_real(monkeypatch)
+    reachable = app.load_cifar_model
+    state = {"refused": True}
+
+    def load(name):
+        if name == app.MODEL_CHOICES[CHOSEN] and state["refused"]:
+            raise DriveRefused(DRIVE_REFUSAL)
+        return reachable(name)
+
+    monkeypatch.setattr(app, "load_cifar_model", load)
+    monkeypatch.setattr(gr, "Warning", lambda message: None)
+    *_, first, _, _ = app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)")
+    assert "could not be loaded" in first
+    state["refused"] = False  # Google lets the download through again
+    *_, second, _, _ = app.run_attack(sample_image(), 8, CHOSEN, "FGSM (Fast)")
+    assert second.startswith("### Result")
+
+
+def test_the_main_model_trained_here_is_the_one_that_takes_the_place(model_dir):
+    assert app.own_fallback(app.model_choices()) is None  # no weights: nothing to fall back to
+    assert app.own_fallback(app.MODEL_CHOICES) is None
+    pgd = "pgd_preact_resnet18.pt"
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / pgd))
+    assert app.own_fallback(app.model_choices()) == ("Own PGD-AT PreActResNet-18", app.OWN_PREFIX + pgd)  # only this one
+    write_own_weights(model_dir)
+    assert app.own_fallback(app.model_choices()) == (fast_at.DISPLAY_NAME, app.OWN_MODEL)
+    reversed_menu = {"pgd": app.OWN_PREFIX + pgd, "main": app.OWN_MODEL}  # the main one, wherever it is in the menu
+    assert app.own_fallback(reversed_menu) == ("main", app.OWN_MODEL)
+
+
+@pytest.mark.parametrize("message, reason", [
+    (DRIVE_REFUSAL, REASON),
+    ("Cannot retrieve the public link of the file. You may need to change the permission to 'Anyone with the link', "
+     "or have had many accesses. Check FAQ in https://github.com/wkentaro/gdown?tab=readme-ov-file#faq.",
+     "Cannot retrieve the public link of the file"),
+    ("HTTPSConnectionPool(host='drive.google.com', port=443): Max retries exceeded with url: /uc?id=1g6o9H1b6vjoBi1USdCB"
+     " (Caused by NewConnectionError('<urllib3.connection.HTTPSConnection object at 0x7f>: Failed to establish a new "
+     "connection'))", "HTTPSConnectionPool(host='drive.google.com', port=443): Max retries exceeded"),
+    ("PytorchStreamReader failed reading zip archive: failed finding central directory",
+     "PytorchStreamReader failed reading zip archive: failed finding central directory"),
+])
+def test_the_reason_is_the_first_sentence_of_the_message_without_links(message, reason):
+    assert app.load_failure_reason(RuntimeError(message)) == reason
+
+
+def test_the_reason_is_short_plain_text():
+    hostile = app.load_failure_reason(ValueError("<script>alert(1)</script> *bold* [x](y) `code` &amp; more"))
+    assert not set(hostile) & set("<>*[]`&") and "script" in hostile  # nothing that Markdown or HTML would act on
+    assert len(app.load_failure_reason(ValueError("x" * 1000))) == app.LOAD_REASON_LIMIT + 1  # the cut, with an ellipsis
+    assert app.load_failure_reason(KeyError()) == "KeyError" and app.load_failure_reason(ValueError("  \n ")) == "ValueError"
