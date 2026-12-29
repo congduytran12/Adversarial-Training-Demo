@@ -245,7 +245,7 @@ Run with `notebooks/evaluate_colab.ipynb` on a Colab T4 GPU: the **first 200** C
 | Bartoldson2024 WRN-94-16 | 94.00 | 80.50 | 76.50 | 76.50 | 75.50 |
 | Amini2024 MeanSparse WRN-94-16 | 94.00 | 82.00 | 77.00 | 77.50 | 77.00 |
 
-How to read it: with only 200 images the error is about +/-3 points, so the order of the three robust models is not settled. The "Worst case" column covers only these three attacks, so it is an upper bound on true robustness: the published AutoAttack numbers above (full test set, stronger attacks) are lower. MeanSparse is expected to look better here than under an attack that works around it (see the note above). Use `--n 1000` and all seven attacks for a firmer comparison.
+How to read it: with only 200 images a 95% interval is about +/-6 points, so the order of the three robust models is not settled. The "Worst case" column covers only these three attacks, so it is an upper bound on true robustness: the published AutoAttack numbers above (full test set, stronger attacks) are lower. MeanSparse is expected to look better here than under an attack that works around it (see the note above). Use `--n 1000` and all seven attacks for a firmer comparison.
 
 ## Train your own robust model
 
