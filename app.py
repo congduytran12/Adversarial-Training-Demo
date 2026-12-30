@@ -158,12 +158,21 @@ def log_load_failure(name, error):
 
 def own_fallback(choices):
     """(menu name, load_cifar_model name) of the model trained here that takes the place of a RobustBench model that cannot
-    be loaded: the main one (FGSM-RS) if it is on offer, else the first other one. None if no such model is on offer."""
+    be loaded, and that the menu starts on (see default_model): the main one (FGSM-RS) if it is on offer, else the first
+    other one. None if no such model is on offer."""
     own = {menu_name: name for menu_name, name in choices.items() if name.startswith(OWN_PREFIX)}
     for menu_name, name in own.items():
         if name == OWN_MODEL:
             return menu_name, name
     return next(iter(own.items()), None)
+
+
+def default_model(choices):
+    """The menu name that the robust-model menu starts on: the model trained here, if one is on offer, because it is much
+    smaller than the RobustBench models, so it loads at once and does not depend on Google Drive. A RobustBench model is one
+    choice away for the stronger test. Without a model trained here, the first RobustBench model, as before."""
+    own = own_fallback(choices)
+    return own[0] if own else next(iter(choices))
 
 
 def load_standard():
@@ -441,6 +450,7 @@ def picture_updates(attack_target):
 
 def build_demo():
     props = picture_props(DEFAULT_TARGET)
+    choices = model_choices()  # once: the menu, the model it starts on and the note below have to agree
     with gr.Blocks() as demo:
         gr.Markdown("# Adversarial Attack Demo (RobustBench)")
         gr.Markdown("**Compare** a standard CIFAR-10 model against adversarially trained robust models under attack.")
@@ -457,7 +467,7 @@ def build_demo():
                 if examples:  # click one to fill the box above; nothing runs until "Run Attack"
                     gr.Examples(examples=[[path] for path in examples], inputs=[input_img],
                                 label="Or start from a CIFAR-10 test image", examples_per_page=len(examples))
-                model_dropdown = gr.Dropdown(choices=list(model_choices()), value="Bartoldson2024 WRN-94-16",
+                model_dropdown = gr.Dropdown(choices=list(choices), value=default_model(choices),
                                              label="Select Robust Model")
                 attack_dropdown = gr.Dropdown(choices=list(ATTACK_CHOICES), value=DEFAULT_ATTACK,
                                               label="Select Attack Method")
@@ -510,17 +520,19 @@ def build_demo():
             - **Original** is your image shrunk to 32×32 pixels, which is all the models ever see; the attacked image
               is that same picture plus the noise.
             - Attack strength is counted in 1/255 steps (one pixel level): 8 is the usual CIFAR-10 budget.
-            - The first run of each model downloads its weights (large for the WRN-94-16 models). If a RobustBench
+            - The first run of each RobustBench model downloads its weights (large for the WRN-94-16 models). If such a
               download fails (Google Drive sometimes refuses a popular file for up to a day), the demo uses the model
               trained for this project instead, when it is on offer, and says so above the result.
             """
         )
 
-        if len(model_choices()) > len(MODEL_CHOICES):
+        if len(choices) > len(MODEL_CHOICES):
             gr.Markdown(
                 "**Own …PreActResNet-18** models were trained for this project (FGSM from a random start, Wong et al. "
-                "2020, or PGD for comparison) in minutes to hours on one GPU. They are far smaller than the RobustBench "
-                "models, so expect them to resist less. Measure one with `evaluate.py` (see the README)."
+                "2020, or PGD for comparison) in minutes to hours on one GPU. "
+                f"The menu starts on **{default_model(choices)}**, which is small and quick to load. "
+                "These models are far smaller than the RobustBench models, so expect them to resist less: choose a "
+                "RobustBench model in the menu for the stronger test. Measure one with `evaluate.py` (see the README)."
             )
 
         run_btn.click(

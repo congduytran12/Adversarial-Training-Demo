@@ -910,3 +910,60 @@ def test_the_reason_is_short_plain_text():
     assert not set(hostile) & set("<>*[]`&") and "script" in hostile  # nothing that Markdown or HTML would act on
     assert len(app.load_failure_reason(ValueError("x" * 1000))) == app.LOAD_REASON_LIMIT + 1  # the cut, with an ellipsis
     assert app.load_failure_reason(KeyError()) == "KeyError" and app.load_failure_reason(ValueError("  \n ")) == "ValueError"
+
+
+# ------------------------------------------------------------------ which model the menu starts on
+
+def robust_menu(demo):
+    return component(demo, gr.Dropdown, "Select Robust Model")
+
+
+def test_the_menu_starts_on_the_model_trained_here_when_it_is_on_offer(model_dir):
+    write_own_weights(model_dir)
+    menu = robust_menu(app.build_demo())
+    assert menu.value == fast_at.DISPLAY_NAME
+    assert [name for name, _ in menu.choices] == list(app.MODEL_CHOICES) + [fast_at.DISPLAY_NAME]  # the menu is as before
+
+
+def test_without_a_model_trained_here_the_menu_starts_on_the_first_robustbench_model(model_dir):
+    menu = robust_menu(app.build_demo())
+    assert menu.value == "Bartoldson2024 WRN-94-16" == next(iter(app.MODEL_CHOICES))
+
+
+def test_an_address_for_the_weights_is_enough_for_the_menu_to_start_on_the_model(model_dir, monkeypatch):
+    monkeypatch.setenv("OWN_MODEL_URL", "https://example.org/w.pt")
+    assert robust_menu(app.build_demo()).value == fast_at.DISPLAY_NAME
+
+
+def test_the_main_model_trained_here_is_the_one_the_menu_starts_on(model_dir):
+    first = next(iter(app.MODEL_CHOICES))
+    assert app.default_model(app.model_choices()) == first  # nothing trained here: the first RobustBench model, as before
+    assert app.default_model(app.MODEL_CHOICES) == first
+    pgd = "pgd_preact_resnet18.pt"
+    fast_at.save_checkpoint(fast_at.preact_resnet18(width=4), str(model_dir / pgd))
+    assert app.default_model(app.model_choices()) == "Own PGD-AT PreActResNet-18"  # only this one is there
+    write_own_weights(model_dir)
+    assert app.default_model(app.model_choices()) == fast_at.DISPLAY_NAME
+    assert app.default_model({"pgd": app.OWN_PREFIX + pgd, "main": app.OWN_MODEL}) == "main"  # wherever it is in the menu
+
+
+def test_a_first_run_on_what_the_menu_starts_on_needs_no_robustbench_download(model_dir, monkeypatch):
+    write_own_weights(model_dir)
+    downloads_fail(monkeypatch)  # Google Drive refuses the three RobustBench models; the standard model still loads
+    toasts = []
+    monkeypatch.setattr(gr, "Warning", toasts.append)
+    start = robust_menu(app.build_demo()).value
+    out = app.run_attack(sample_image(), 8, start, "FGSM (Fast)")
+    assert len(out) == 8 and out[5].startswith("### Result") and "could not be loaded" not in out[5]
+    assert set(app.run_curve(sample_image(), start)["Model"]) == {"Standard", "Robust"}
+    assert toasts == []  # nothing had to be replaced
+
+
+def test_the_page_says_which_model_it_starts_on_and_that_it_is_the_weaker_one(model_dir):
+    def paragraphs(demo):
+        return [b.value for b in blocks_of(demo, gr.Markdown) if "Own …PreActResNet-18" in (b.value or "")]
+
+    assert paragraphs(app.build_demo()) == []  # nothing trained here, nothing to say about it
+    write_own_weights(model_dir)
+    (text,) = paragraphs(app.build_demo())
+    assert f"starts on **{fast_at.DISPLAY_NAME}**" in text and "RobustBench" in text and "resist less" in text
